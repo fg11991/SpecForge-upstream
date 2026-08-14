@@ -113,8 +113,17 @@ job2 = consumer(每节点 8 rank)。地址通过共享盘 `RUN_ROOT` 传递。
 
 | 位置 | 做什么 |
 |---|---|
-| `patches/sglang/v0.5.14/spec-capture.patch:787` | Ascend 分支把 `MOONCAKE_GLOBAL_SEGMENT_SIZE` 显式 mount 成 **CPU 内存段**,`local_buffer_size` 强制置 0 |
-| `patches/sglang/v0.5.14/spec-capture.patch:613` | `capture_method in ("dflash", "dspark")` 走**同一条** aux 分支,feature schema 相同 |
+> **以下取自本分支(`feat/dspark-vocab-mapping`)的 patch。** 该文件在不同分支间
+> **内容不同,不只是行号偏移** —— `dsv4-dspark-moe` 上的同一文件多出 `dspark` 取值
+> 和 Ascend CPU-mount 逻辑。核对 patch 行为时务必确认当前分支。
+
+| 位置 | 做什么 |
+|---|---|
+| `spec-capture.patch:289` | `if spec_capture_method == "dflash"` → 置 `dflash_use_aux_hidden_state` + `dflash_family_use_aux_hidden_state`;**`else` → 置 `eagle_use_aux_hidden_state`**。是 if/else,不是白名单校验 |
+| `spec-capture.patch:325` | `spec_capture_method` 的 help 原文:`'eagle3' or 'dflash'` —— 本分支**没有** `dspark` 取值 |
+| `spec-capture.patch:21` | `last_hidden_states_to_store = hidden_states if (capture_hidden_mode.is_full() and aux_hidden_states is not None) else None` —— **不看 capture_method** |
+| `spec-capture.patch:534` | 请求里要了 `last_hidden` 却没捕获到 → 直接 `raise`,不静默返回空 |
+| `spec-capture.patch:429/432` | 直接把 `MOONCAKE_GLOBAL_SEGMENT_SIZE` / `MOONCAKE_LOCAL_BUFFER_SIZE` 传给 `store.setup()`。**本分支没有 Ascend `allocate_and_mount_segment` 那段**,`local_buffer_size` 不会被强制置 0 |
 
 ---
 
@@ -265,7 +274,8 @@ ref-distributor: end-of-stream leaves 15 refs, fewer than one optimizer window
 | 结论 | 证据 |
 |---|---|
 | 跨机 Mooncake 传输可用 | 2+2 和 5+3 两个规模下 producer→consumer 链路都通,consumer 收到 refs 并完成训练步 |
-| `dflash` 与 `dspark` 两个 capture method 等价 | `spec-capture.patch:613` 走同一条 aux 分支,feature schema 相同;上机用 `dflash` 跑通 |
+| **本分支上 `--spec-capture-method` 必须是 `dflash`** | `patch:289` 是 `if == "dflash" ... else eagle3`,本分支无 `dspark` 取值;DSpark 属 dflash family(`dspark/providers.py:11` 导入 `dflash_family_data`),走 `dflash_family_use_aux_hidden_state` 这条线 |
+| `dflash` 能正确捕获 DSpark 所需的 `last_hidden` | `patch:21` 的产出条件只看 `capture_hidden_mode.is_full() and aux_hidden_states is not None`,**与 capture_method 无关**;`patch:534` 对缺失是硬报错;上机 `verify_capture_specs` 通过并完成 3 个训练步 |
 | `_DIST_ENV` 5 个变量的判定逻辑 | `launch_plan.py:180` 代码 + 上机实际报错文本吻合 |
 | `load_config` 先校验 YAML 后叠加 override | `schema.py:1041` 代码 + `--plan` 实际报错吻合 |
 | drop_last 语义 | `ref_distributor.py:25` docstring + 上机日志 `leaves 15 refs` 吻合 |
@@ -288,7 +298,8 @@ ref-distributor: end-of-stream leaves 15 refs, fewer than one optimizer window
 
 - **事实**:worker 节点两个 server 被 `Killed`(bash 对 SIGKILL 的措辞),补上 CANN `set_env.sh` + `PYTHONPATH` 后可正常启动。
 - **矛盾**:环境缺失的正常表现是 `ModuleNotFoundError` traceback + 退出码 1,bash **不会打印任何东西**。SIGKILL 说明是被外部杀死的。**"补 PYTHONPATH 就好了"解释不了这个信号。**
-- **当时的另一条假设**:host 内存 OOM。每节点并发起 2 个 TP=4 的 27B server,估算加载峰值 ≈ 2 × 4 × (13.5 GiB 分片 + ~3 GiB 运行时) ≈ 132 GiB,叠加 `MOONCAKE_GLOBAL_SEGMENT_SIZE=32 GiB` × 2 server = 64 GiB 常驻 CPU 段(`spec-capture.patch:787`)。
+- **当时的另一条假设**:host 内存 OOM。每节点并发起 2 个 TP=4 的 27B server,估算加载峰值 ≈ 2 × 4 × (13.5 GiB 分片 + ~3 GiB 运行时) ≈ 132 GiB,叠加 `MOONCAKE_GLOBAL_SEGMENT_SIZE=32 GiB` × 2 server 的 Mooncake 段。
+  (注:本分支 `patch:429` 把该值直接传给 `store.setup()`,段落在何种内存上由 vendor Mooncake 决定,未在本环境确认;`dsv4-dspark-moe` 上那段"显式 mount 成 CPU 段"的逻辑**不在本分支**。)
 - **为什么没能证实或证伪**:`server-*.log` 的尾部内容和 `dmesg | grep -i oom` **始终没有拿到**。
 
 **可能是两个原因叠加**(环境缺失让某个 TP 子进程异常,平台随后清理整组进程;同时内存本就紧张)。
@@ -403,14 +414,18 @@ specforge train -c "$CONFIG_PATH" --role consumer --node-rank "${TRAINER_NODE_RA
 **先跑 `--plan`**:几秒出结果、不起进程,把配置错误一次抓完。本次 §3.7 那个错就是它挡下来的,
 否则要等十几分钟加载完 27B 才报。
 
-### 7.4 容易静默失效的四个参数
+### 7.4 容易静默失效的五个参数
 
 | 参数 | 坑 |
 |---|---|
+| **`--spec-capture-method`** | 本分支**只能是 `dflash`**。`patch:289` 是 `if == "dflash" ... else eagle3`,不是白名单校验 —— 写 `dspark`(或任何拼错的值)会**静默**装成 EAGLE3 的 hook。DSpark 走的是 dflash family 那条线 |
 | `data.max_prompts` | 冒烟用完必须删,否则样本数不足一个 window 会被 drop_last(§3.6) |
 | `data.cache_key` | 一旦显式设置,换数据集/改 `max_length`/`chat_template` **必须手动改 key**,否则静默读旧缓存 |
 | `--spec-capture-aux-layer-ids` | 必须等于 draft config 的 `dflash_config.target_layer_ids`。换 draft config 时最容易漏 |
 | `runtime.*` | 加到 training 脚本的 override 里静默无效(§3.8) |
+
+> `MOONCAKE_LOCAL_BUFFER_SIZE`:本分支不会把它强制置 0(§2.5),上机用的 1 GiB 是有效值。
+> 若参考 `dsv4-dspark-moe` 分支的文档把它改成 0,在本分支上是**未验证**的改动。
 
 ---
 
