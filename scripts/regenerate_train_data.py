@@ -53,6 +53,29 @@ except ModuleNotFoundError:
     from conversation_validation import has_think_marker, validate_conversation
 
 
+# vLLM deprecated ``reasoning_content`` in favour of ``reasoning`` and renames the
+# field on both the request and the response, so a server new enough to do that
+# returns reasoning under a name this script used to miss entirely -- every row
+# then failed the non-empty check below. Read whichever name the server used, and
+# keep the old one first so an older server is unaffected.
+REASONING_FIELDS = ("reasoning_content", "reasoning")
+
+
+def extract_reasoning(response_message: Any) -> str | None:
+    """Return the reasoning text a chat response carries, under either name."""
+    for field in REASONING_FIELDS:
+        value = getattr(response_message, field, None)
+        if isinstance(value, str):
+            return value
+    model_extra = getattr(response_message, "model_extra", None)
+    if isinstance(model_extra, dict):
+        for field in REASONING_FIELDS:
+            value = model_extra.get(field)
+            if isinstance(value, str):
+                return value
+    return None
+
+
 def validate_regen_input(data: Any) -> str | None:
     """Return why a ShareGPT row cannot be regenerated, or ``None``."""
     if not isinstance(data, dict):
@@ -299,11 +322,7 @@ def call_sglang(
             }
             if args.reasoning == "save":
                 response_message = resp.choices[0].message
-                reasoning_content = getattr(response_message, "reasoning_content", None)
-                if reasoning_content is None:
-                    model_extra = getattr(response_message, "model_extra", None)
-                    if isinstance(model_extra, dict):
-                        reasoning_content = model_extra.get("reasoning_content")
+                reasoning_content = extract_reasoning(response_message)
                 if max_tokens is None and (
                     not isinstance(response_text, str)
                     or not response_text.strip()
