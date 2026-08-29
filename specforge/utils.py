@@ -192,12 +192,13 @@ def print_on_rank0(message):
         logger.info(message)
 
 
-def safe_conversations_generator(file_path):
+def safe_conversations_generator(file_path, is_preformatted=False):
     """
-    Generator that:
-    1. Extracts the 'conversations' field.
-    2. Preserves all original fields within each message.
-    3. [Key step] Converts all list/dict-type field values to strings to resolve mixed-type conflicts (e.g., for Arrow compatibility).
+    Load JSONL rows for offline feature preparation.
+
+    Preformatted rows preserve their top-level ``text`` string. Conversation
+    rows preserve the historical behavior: extract ``conversations`` and
+    serialize nested message/tool values for Arrow compatibility.
     """
     with open(file_path, "r", encoding="utf-8") as f:
         for i, line in enumerate(f):
@@ -206,6 +207,18 @@ def safe_conversations_generator(file_path):
                 continue
             try:
                 row = json.loads(line)
+
+                if is_preformatted:
+                    text = row.get("text")
+                    if not isinstance(text, str) or not text:
+                        logger.warning(
+                            f"Line {i + 1}: 'text' must be a non-empty string "
+                            "when is_preformatted=True. Please check!"
+                        )
+                        continue
+                    yield {"text": text}
+                    continue
+
                 raw_convs = row.get("conversations", [])
 
                 # 1. Ensure 'conversations' is a list

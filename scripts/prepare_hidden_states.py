@@ -37,7 +37,7 @@ torchrun --nproc_per_node=2 \
     --num-samples 10000 \
     --strategy dspark \
     --draft-model-config configs/qwen3-8b-dspark.json \
-    --is-performatted
+    --is-preformatted
 """
 
 import argparse
@@ -851,7 +851,10 @@ def main():
         print_with_rank("Loading/building dataset cache...")
         dataset = Dataset.from_generator(
             generator=safe_conversations_generator,
-            gen_kwargs={"file_path": args.data_path},
+            gen_kwargs={
+                "file_path": args.data_path,
+                "is_preformatted": args.is_preformatted,
+            },
             cache_dir=os.path.join(
                 os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                 "cache",
