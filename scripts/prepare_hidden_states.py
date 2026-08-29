@@ -132,6 +132,15 @@ def parse_args():
     data_group.add_argument("--num-samples", type=int, default=None)
     data_group.add_argument("--build-dataset-num-proc", type=int, default=8)
     data_group.add_argument(
+        "--skip-vocab-mapping",
+        "--no-vocab-mapping",
+        action="store_true",
+        help=(
+            "Skip loss-token counting and vocab_mapping.pt generation. Hidden "
+            "states are still prepared normally."
+        ),
+    )
+    data_group.add_argument(
         "--minimum-valid-tokens",
         type=int,
         default=None,
@@ -871,14 +880,18 @@ def main():
     eagle3_dataset = build_processed_dataset(args, dataset, tokenizer)
     print_with_rank(f"Dataset prepared with {len(eagle3_dataset)} samples.")
 
-    vocab_mapping_path = _generate_shared_vocab_mapping(
-        eagle3_dataset,
-        output_path=args.output_path,
-        target_vocab_size=target_vocab_size,
-        draft_vocab_size=draft_vocab_size,
-    )
-    if dist.get_rank() == 0:
-        print(f"Vocabulary mapping ready at {vocab_mapping_path}")
+    if args.skip_vocab_mapping:
+        if dist.get_rank() == 0:
+            print("Skipping vocabulary mapping generation.")
+    else:
+        vocab_mapping_path = _generate_shared_vocab_mapping(
+            eagle3_dataset,
+            output_path=args.output_path,
+            target_vocab_size=target_vocab_size,
+            draft_vocab_size=draft_vocab_size,
+        )
+        if dist.get_rank() == 0:
+            print(f"Vocabulary mapping ready at {vocab_mapping_path}")
 
     # Create DP-sharded dataloader
     data_loader = prepare_dp_dataloaders(
