@@ -14,8 +14,13 @@ import json
 import os
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
+
+from tqdm import tqdm
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -37,6 +42,7 @@ PARSER_TYPES = {
     "glm": GLMParser,
     "openai-harmony": HarmonyParser,
 }
+DEFAULT_NUM_WORKERS = min(8, os.cpu_count() or 1)
 
 
 def positive_int(value: str) -> int:
@@ -67,6 +73,23 @@ def parse_args() -> argparse.Namespace:
         "--overwrite",
         action="store_true",
         help="Replace an existing output file",
+    )
+    parser.add_argument(
+        "--num-workers",
+        type=positive_int,
+        default=DEFAULT_NUM_WORKERS,
+        help=f"Conversation rendering threads (default: {DEFAULT_NUM_WORKERS})",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=positive_int,
+        default=256,
+        help="Lines submitted to the thread pool at a time (default: 256)",
+    )
+    parser.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="Disable the progress bar",
     )
     parser.add_argument("--trust-remote-code", action="store_true")
     return parser.parse_args()
@@ -242,6 +265,44 @@ def output_record(
     return result
 
 
+def convert_line(
+    item: tuple[int, bytes],
+    *,
+    parser,
+    conversations_key: str,
+    keep_source_fields: bool,
+) -> tuple[str, int, Optional[str], int]:
+    """Convert one input line and return status, byte count, payload, dropped."""
+
+    line_number, line = item
+    size = len(line)
+    if not line.strip():
+        return "blank", size, None, 0
+    try:
+        row = json.loads(line)
+        if not isinstance(row, dict):
+            raise ValueError("JSON root is not an object")
+        text, dropped = render_record(
+            parser,
+            row.get(conversations_key),
+            row.get("tools"),
+        )
+        result = output_record(
+            row,
+            text=text,
+            conversations_key=conversations_key,
+            keep_source_fields=keep_source_fields,
+        )
+        payload = json.dumps(
+            result,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+    except (json.JSONDecodeError, TypeError, UnicodeDecodeError, ValueError) as exc:
+        return "error", size, f"WARNING line {line_number}: skipped: {exc}", 0
+    return "converted", size, payload, dropped
+
+
 def main() -> int:
     args = parse_args()
     source = args.input_path.expanduser().resolve()
@@ -273,40 +334,46 @@ def main() -> int:
         )
         os.close(descriptor)
         temporary_path = Path(raw_temporary_path)
-        with source.open("r", encoding="utf-8-sig") as input_stream, temporary_path.open(
+        worker = partial(
+            convert_line,
+            parser=parser,
+            conversations_key=args.conversations_key,
+            keep_source_fields=args.keep_source_fields,
+        )
+        with source.open("rb") as input_stream, temporary_path.open(
             "w", encoding="utf-8"
-        ) as output_stream:
-            for line_number, line in enumerate(input_stream, 1):
-                if not line.strip():
-                    continue
-                try:
-                    row = json.loads(line)
-                    if not isinstance(row, dict):
-                        raise ValueError("JSON root is not an object")
-                    text, dropped = render_record(
-                        parser,
-                        row.get(args.conversations_key),
-                        row.get("tools"),
-                    )
-                    result = output_record(
-                        row,
-                        text=text,
-                        conversations_key=args.conversations_key,
-                        keep_source_fields=args.keep_source_fields,
-                    )
-                except (json.JSONDecodeError, TypeError, ValueError) as exc:
-                    skipped += 1
-                    print(f"WARNING line {line_number}: skipped: {exc}", file=sys.stderr)
-                    continue
-
-                output_stream.write(
-                    json.dumps(result, ensure_ascii=False, separators=(",", ":"))
-                    + "\n"
-                )
-                converted += 1
-                dropped_messages += dropped
-                if args.limit is not None and converted >= args.limit:
+        ) as output_stream, ThreadPoolExecutor(
+            max_workers=args.num_workers
+        ) as executor, tqdm(
+            total=None if args.limit is not None else source.stat().st_size,
+            desc="Converting JSONL",
+            unit="B",
+            unit_scale=True,
+            disable=args.no_progress,
+        ) as progress:
+            numbered_lines = enumerate(input_stream, 1)
+            while args.limit is None or converted < args.limit:
+                batch_size = args.chunk_size
+                if args.limit is not None:
+                    batch_size = min(batch_size, args.limit - converted)
+                batch = list(islice(numbered_lines, batch_size))
+                if not batch:
                     break
+
+                for status, size, payload, dropped in executor.map(worker, batch):
+                    progress.update(size)
+                    if status == "blank":
+                        continue
+                    if status == "error":
+                        skipped += 1
+                        tqdm.write(payload or "WARNING: skipped row", file=sys.stderr)
+                        continue
+
+                    output_stream.write(f"{payload}\n")
+                    converted += 1
+                    dropped_messages += dropped
+                    if args.limit is not None and converted >= args.limit:
+                        break
 
         if converted == 0:
             raise SystemExit("no rows were converted; output was not written")

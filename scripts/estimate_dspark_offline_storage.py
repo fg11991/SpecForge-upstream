@@ -16,8 +16,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import Any, Union
+
+from tqdm import tqdm
 
 
 DSPARK_AUX_LAYERS = 5
@@ -27,6 +32,7 @@ DTYPE_BYTES = {
     "bfloat16": 2,
     "float32": 4,
 }
+DEFAULT_NUM_WORKERS = min(8, os.cpu_count() or 1)
 
 
 def positive_int(value: str) -> int:
@@ -67,28 +73,52 @@ def resolve_hidden_size(source: str) -> int:
     return hidden_size
 
 
-def count_jsonl_rows(path: Path) -> tuple[int, int, int]:
+def classify_jsonl_line(line: bytes) -> tuple[str, int]:
+    size = len(line)
+    if not line.strip():
+        return "blank", size
+    try:
+        row = json.loads(line)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return "invalid", size
+    return ("valid" if isinstance(row, dict) else "invalid"), size
+
+
+def count_jsonl_rows(
+    path: Path,
+    *,
+    num_workers: int,
+    chunk_size: int,
+    show_progress: bool,
+) -> tuple[int, int, int]:
     """Return (JSON-object rows, blank rows, malformed/non-object rows)."""
 
     valid = blank = invalid = 0
-    with path.open("r", encoding="utf-8-sig") as stream:
-        for line in stream:
-            if not line.strip():
-                blank += 1
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                invalid += 1
-                continue
-            if isinstance(row, dict):
-                valid += 1
-            else:
-                invalid += 1
+    with path.open("rb") as stream, ThreadPoolExecutor(
+        max_workers=num_workers
+    ) as executor, tqdm(
+        total=path.stat().st_size,
+        desc="Scanning JSONL",
+        unit="B",
+        unit_scale=True,
+        disable=not show_progress,
+    ) as progress:
+        while True:
+            lines = list(islice(stream, chunk_size))
+            if not lines:
+                break
+            for status, size in executor.map(classify_jsonl_line, lines):
+                if status == "valid":
+                    valid += 1
+                elif status == "blank":
+                    blank += 1
+                else:
+                    invalid += 1
+                progress.update(size)
     return valid, blank, invalid
 
 
-def format_bytes(value: int | float) -> str:
+def format_bytes(value: Union[int, float]) -> str:
     units = ("B", "KiB", "MiB", "GiB", "TiB", "PiB")
     amount = float(value)
     for unit in units[:-1]:
@@ -139,6 +169,23 @@ def parse_args() -> argparse.Namespace:
             "omit when compression behavior has not been measured"
         ),
     )
+    parser.add_argument(
+        "--num-workers",
+        type=positive_int,
+        default=DEFAULT_NUM_WORKERS,
+        help=f"JSON parsing threads (default: {DEFAULT_NUM_WORKERS})",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=positive_int,
+        default=4096,
+        help="Lines submitted to the thread pool at a time (default: 4096)",
+    )
+    parser.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="Disable the progress bar",
+    )
     return parser.parse_args()
 
 
@@ -157,7 +204,12 @@ def main() -> int:
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
 
-    valid_rows, blank_rows, invalid_rows = count_jsonl_rows(data_path)
+    valid_rows, blank_rows, invalid_rows = count_jsonl_rows(
+        data_path,
+        num_workers=args.num_workers,
+        chunk_size=args.chunk_size,
+        show_progress=not args.no_progress,
+    )
     selected_rows = valid_rows
     if args.num_samples is not None:
         selected_rows = min(selected_rows, args.num_samples)
