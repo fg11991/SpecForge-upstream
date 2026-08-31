@@ -511,13 +511,21 @@ class HiddenStatesGenerator:
                 )
                 return
 
-        if self.compress:
-            with gzip.open(
-                output_file, "wb", compresslevel=self.compression_level
-            ) as f:
-                torch.save(persisted, f)
-        else:
-            torch.save(persisted, output_file)
+        temporary = f"{output_file}.{uuid.uuid4().hex}.tmp"
+        try:
+            if self.compress:
+                with gzip.open(
+                    temporary, "wb", compresslevel=self.compression_level
+                ) as f:
+                    torch.save(persisted, f)
+            else:
+                torch.save(persisted, temporary)
+            # Publish only a fully closed stream. Interrupted jobs may leave a
+            # .tmp file, but the training reader never lists that suffix.
+            os.replace(temporary, output_file)
+        finally:
+            if os.path.exists(temporary):
+                os.remove(temporary)
 
     def _save_tensor_async(
         self,
@@ -602,13 +610,21 @@ class HiddenStatesGenerator:
             return [False] * len(global_indices)
 
         def check_single_file(idx):
-            if os.path.exists(self._get_file_path(output_path, idx)):
+            def is_nonempty_file(path):
+                try:
+                    return os.path.isfile(path) and os.path.getsize(path) > 0
+                except OSError:
+                    return False
+
+            if is_nonempty_file(self._get_file_path(output_path, idx)):
                 return True
             uncompressed_ckpt = self._get_file_path(output_path, idx, extension=".ckpt")
             compressed_ckpt = self._get_file_path(
                 output_path, idx, extension=".ckpt.gz"
             )
-            return os.path.exists(uncompressed_ckpt) or os.path.exists(compressed_ckpt)
+            return is_nonempty_file(uncompressed_ckpt) or is_nonempty_file(
+                compressed_ckpt
+            )
 
         # Parallel file existence check
         with ThreadPoolExecutor(max_workers=self.num_io_threads) as executor:

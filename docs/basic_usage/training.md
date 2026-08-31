@@ -295,6 +295,13 @@ materialization. If omitted, the former trainer defaults are retained:
 EAGLE3/P-EAGLE use four workers and DFlash-family strategies use eight. Set it
 to zero for fully synchronous loading.
 
+Local offline runs fail fast on a corrupt feature by default. Set
+`data.max_corrupt_offline_samples` to a small positive per-rank allowance to
+continue past truncated gzip/torch archives or missing feature keys. The bad
+reference is logged and replaced with a known-good local sample; keeping the
+batch full is required so distributed ranks execute the same collectives.
+Resource failures such as OOM and transform/collate errors are never skipped.
+
 Enable a bounded, per-rank PyTorch trace without a separate profiler entry:
 
 ```yaml

@@ -1,6 +1,7 @@
 # coding=utf-8
 """Offline EAGLE vocab mapping is derivable from canonical feature files."""
 
+import gzip
 import tempfile
 import unittest
 from collections import Counter
@@ -130,6 +131,50 @@ class OfflineVocabMappingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(ValueError, "no offline feature files"):
                 count_effective_feature_tokens(directory)
+
+    def test_skips_corrupt_features_within_the_configured_tolerance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            torch.save(
+                {
+                    "input_ids": torch.tensor([1, 2, 2]),
+                    "loss_mask": torch.tensor([1, 1, 1]),
+                },
+                root / "000.ckpt",
+            )
+            corrupt = root / "001.ckpt.gz"
+            with gzip.open(corrupt, "wb") as stream:
+                torch.save(
+                    {
+                        "input_ids": torch.tensor([3]),
+                        "loss_mask": torch.tensor([1]),
+                    },
+                    stream,
+                )
+            with corrupt.open("r+b") as stream:
+                stream.truncate(corrupt.stat().st_size - 8)
+
+            counts = count_effective_feature_tokens(
+                directory,
+                target_vocab_size=8,
+                max_corrupt_samples=1,
+            )
+
+        self.assertEqual(counts, {1: 1, 2: 2})
+
+    def test_corrupt_feature_tolerance_is_bounded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for index in range(2):
+                path = root / f"{index:03d}.ckpt.gz"
+                path.write_bytes(b"\x1f\x8b")
+
+            with self.assertRaisesRegex(RuntimeError, "found 2, allowed 1"):
+                count_effective_feature_tokens(
+                    directory,
+                    target_vocab_size=8,
+                    max_corrupt_samples=1,
+                )
 
     def test_local_offline_assembly_builds_and_reuses_cached_mapping(self):
         with tempfile.TemporaryDirectory() as directory:

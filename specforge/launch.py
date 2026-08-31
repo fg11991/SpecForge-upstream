@@ -76,6 +76,7 @@ def _assemble_trainer(
     sp_ulysses_size: int = 1,
     sp_ring_size: int = 1,
     dataloader_num_workers: int = 0,
+    max_corrupt_offline_samples: int = 0,
     profiling_options=None,
     fit_context=None,
     on_fit_success: Optional[Callable[[int], None]] = None,
@@ -150,6 +151,7 @@ def _assemble_trainer(
         sp_ulysses_size=sp_ulysses_size,
         sp_ring_size=sp_ring_size,
         dataloader_num_workers=dataloader_num_workers,
+        max_corrupt_offline_samples=max_corrupt_offline_samples,
         profiling_options=profiling_options,
         fit_context=fit_context,
         on_fit_success=on_fit_success,
@@ -255,6 +257,7 @@ def _make_offline_eval_data_factory(
     ttt_length: int,
     use_usp_preprocess: bool,
     dataloader_num_workers: int,
+    max_corrupt_offline_samples: int = 0,
 ):
     """Build a fresh re-iterable eval loader over the offline feature path."""
     provider = algorithm.providers.offline_for(modality)
@@ -287,6 +290,7 @@ def _make_offline_eval_data_factory(
             drop_last=False,
             strategy=algorithm.name,
             num_workers=dataloader_num_workers,
+            max_corrupt_offline_samples=max_corrupt_offline_samples,
         )
 
     return build_loader
@@ -573,6 +577,7 @@ def build_offline_runtime(
     max_checkpoints: int = 0,
     strategy_kwargs: Optional[Mapping[str, Any]] = None,
     dataloader_num_workers: int = 0,
+    max_corrupt_offline_samples: int = 0,
     profiling_options=None,
 ):
     """Assemble the colocated offline dataflow (``LocalFeatureStore``).
@@ -624,6 +629,7 @@ def build_offline_runtime(
             ttt_length=ttt_length,
             use_usp_preprocess=use_usp_preprocess,
             dataloader_num_workers=dataloader_num_workers,
+            max_corrupt_offline_samples=max_corrupt_offline_samples,
         )
     return _assemble_trainer(
         algorithm=algorithm,
@@ -662,6 +668,7 @@ def build_offline_runtime(
         sp_ulysses_size=sp_ulysses_size,
         sp_ring_size=sp_ring_size,
         dataloader_num_workers=dataloader_num_workers,
+        max_corrupt_offline_samples=max_corrupt_offline_samples,
         profiling_options=profiling_options,
     )
 

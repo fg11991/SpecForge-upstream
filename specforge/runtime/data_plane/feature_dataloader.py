@@ -16,6 +16,7 @@ the handle immediately, so prefetch can never race a release.
 
 from __future__ import annotations
 
+import logging
 import os
 import queue as queue_module
 import threading
@@ -27,7 +28,10 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 import torch
 
 from specforge.runtime.contracts import SampleRef, TrainBatch
-from specforge.runtime.data_plane.feature_store import FeatureStore
+from specforge.runtime.data_plane.feature_store import (
+    FeatureStore,
+    is_corrupt_feature_file_error,
+)
 from specforge.runtime.data_plane.sample_ref_queue import SampleRefQueue
 
 PerSampleTransform = Callable[[Dict[str, torch.Tensor]], Dict[str, torch.Tensor]]
@@ -37,6 +41,7 @@ _PREFETCH_POLL_S = 0.1
 _PREFETCH_JOIN_TIMEOUT_S = float(
     os.environ.get("SPECFORGE_LOADER_JOIN_TIMEOUT_S", "5.0")
 )
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -106,6 +111,7 @@ class FeatureDataLoader:
         ack: bool = True,
         gc_interval_s: Optional[float] = 15.0,
         num_workers: int = 0,
+        max_corrupt_offline_samples: int = 0,
     ) -> None:
         if (queue is None) == (refs is None):
             raise ValueError(
@@ -129,6 +135,13 @@ class FeatureDataLoader:
         if num_workers < 0:
             raise ValueError("num_workers must be >= 0")
         self.num_workers = int(num_workers)
+        if max_corrupt_offline_samples < 0:
+            raise ValueError("max_corrupt_offline_samples must be >= 0")
+        self.max_corrupt_offline_samples = int(max_corrupt_offline_samples)
+        self._corrupt_refs: "OrderedDict[str, str]" = OrderedDict()
+        self._corrupt_refs_lock = threading.Lock()
+        self._replacement_ref: Optional[SampleRef] = None
+        self._replacement_lock = threading.Lock()
         self._seek_batches = 0
         # Remote stores defer a physical free while the get() read-lease is live
         # (Mooncake remove -> -706): release() parks it and gc() must retry.
@@ -188,7 +201,7 @@ class FeatureDataLoader:
                         f"feature {name!r}: {spec} vs {expected}"
                     )
 
-    def _materialize(self, ref: SampleRef) -> Dict[str, torch.Tensor]:
+    def _fetch(self, ref: SampleRef) -> Dict[str, torch.Tensor]:
         tensors, handle = self.store.get(ref, device=self.device)
         try:
             if self.clone_on_fetch:
@@ -198,13 +211,99 @@ class FeatureDataLoader:
             # tensor validation failures must not strand that handle.
             self.store.release(handle, reason="loaded")
         self._maybe_gc()
+        return tensors
+
+    def _materialize(self, ref: SampleRef) -> Dict[str, torch.Tensor]:
+        tensors = self._fetch(ref)
+        if self.per_sample_transform is not None:
+            tensors = self.per_sample_transform(tensors)
+        return tensors
+
+    def _record_corrupt_ref(self, ref: SampleRef, exc: BaseException) -> None:
+        with self._corrupt_refs_lock:
+            if ref.sample_id in self._corrupt_refs:
+                return
+            path = ref.feature_store_uri.removeprefix("file://")
+            self._corrupt_refs[ref.sample_id] = path
+            count = len(self._corrupt_refs)
+            if count > self.max_corrupt_offline_samples:
+                paths = list(self._corrupt_refs.values())
+                raise RuntimeError(
+                    "corrupt offline feature tolerance exceeded: "
+                    f"found {count}, allowed {self.max_corrupt_offline_samples}; "
+                    f"corrupt files={paths}"
+                ) from exc
+            logger.warning(
+                "Skipping corrupt offline feature %s (%d/%d allowed): %s: %s",
+                path,
+                count,
+                self.max_corrupt_offline_samples,
+                type(exc).__name__,
+                exc,
+            )
+
+    def _fetch_replacement(self, corrupt_ref: SampleRef) -> Dict[str, torch.Tensor]:
+        """Return one valid local sample so a fixed distributed batch stays full."""
+        assert self._refs is not None
+        with self._replacement_lock:
+            candidates = []
+            if self._replacement_ref is not None:
+                candidates.append(self._replacement_ref)
+            candidates.extend(self._refs)
+            visited = set()
+            for candidate in candidates:
+                if (
+                    candidate.sample_id == corrupt_ref.sample_id
+                    or candidate.sample_id in visited
+                ):
+                    continue
+                visited.add(candidate.sample_id)
+                with self._corrupt_refs_lock:
+                    known_corrupt = candidate.sample_id in self._corrupt_refs
+                if known_corrupt:
+                    continue
+                try:
+                    tensors = self._fetch(candidate)
+                except Exception as exc:
+                    if not is_corrupt_feature_file_error(exc):
+                        raise
+                    self._record_corrupt_ref(candidate, exc)
+                    if self._replacement_ref is candidate:
+                        self._replacement_ref = None
+                    continue
+                self._replacement_ref = candidate
+                return tensors
+        raise RuntimeError(
+            "cannot replace corrupt offline feature: this rank has no readable "
+            "offline sample"
+        )
+
+    def _materialize_tolerant(self, ref: SampleRef) -> Dict[str, torch.Tensor]:
+        with self._corrupt_refs_lock:
+            known_corrupt = ref.sample_id in self._corrupt_refs
+        if known_corrupt:
+            tensors = self._fetch_replacement(ref)
+        else:
+            try:
+                tensors = self._fetch(ref)
+            except Exception as exc:
+                tolerates_file = (
+                    self.max_corrupt_offline_samples > 0
+                    and self._refs is not None
+                    and ref.feature_store_uri.startswith("file://")
+                    and is_corrupt_feature_file_error(exc)
+                )
+                if not tolerates_file:
+                    raise
+                self._record_corrupt_ref(ref, exc)
+                tensors = self._fetch_replacement(ref)
         if self.per_sample_transform is not None:
             tensors = self.per_sample_transform(tensors)
         return tensors
 
     def _make_batch(self, refs: List[SampleRef]) -> TrainBatch:
         self._validate_refs(refs)
-        per_sample = [self._materialize(r) for r in refs]
+        per_sample = [self._materialize_tolerant(r) for r in refs]
         batch_tensors = self.collate_fn(per_sample)
         non_tensors = [
             name

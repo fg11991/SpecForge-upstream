@@ -51,6 +51,7 @@ import io
 import itertools
 import logging
 import os
+import pickle
 import threading
 import time
 import uuid
@@ -67,6 +68,33 @@ from specforge.runtime.contracts import (
 )
 
 logger = logging.getLogger(__name__)
+
+_CORRUPT_ARCHIVE_MARKERS = (
+    "pytorchstreamreader",
+    "failed finding central directory",
+    "invalid header",
+    "unexpected pos",
+    "pickle data was truncated",
+)
+
+
+def is_corrupt_feature_file_error(exc: BaseException) -> bool:
+    """Return whether ``exc`` specifically describes corrupt serialized data."""
+    seen = set()
+    current: Optional[BaseException] = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (EOFError, gzip.BadGzipFile, pickle.UnpicklingError)):
+            return True
+        message = str(current).lower()
+        if isinstance(current, KeyError) and "missing key" in message:
+            return True
+        if isinstance(current, (RuntimeError, ValueError)) and any(
+            marker in message for marker in _CORRUPT_ARCHIVE_MARKERS
+        ):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 _DTYPE_BYTES = {  # best-effort; falls back to element_size() for real tensors
     "float32": 4,

@@ -1,52 +1,41 @@
 #!/usr/bin/env python3
-"""Evaluate vocabulary-mapping coverage on a preformatted training JSONL.
+"""Evaluate vocabulary-mapping coverage on preformatted training JSONL.
 
-SpecForge builds vocabulary mappings from loss-bearing tokens only. This script
-reproduces preformatted tokenization and loss-mask generation, then reports the
-frequency-weighted mapping rate and distinct-token coverage for either an
-existing ``t2d/d2t`` file or one or more hypothetical top-K vocabulary sizes.
+The source is tokenized with the same Hugging Face Dataset pipeline used by
+training. Loss-bearing token frequencies are then accumulated batch by batch
+with ``torch.bincount``. This deliberately avoids a per-line thread pool:
+tokenizers and PyTorch have their own native parallel runtimes, so nesting them
+inside Python threads can exhaust the process/thread limit on large corpora.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import logging
 import os
 import sys
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
-from functools import partial
-from itertools import islice
 from pathlib import Path
 from typing import Optional
 
 import torch
-from tqdm import tqdm
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts.build_vocab_mapping import tally_loss_tokens  # noqa: E402
 from specforge.core.compact_teacher import (  # noqa: E402
     validate_vocab_mapping_consistency,
 )
-from specforge.data.parse import (  # noqa: E402
-    GeneralParser,
-    GLMParser,
-    HarmonyParser,
-    ThinkingParser,
-)
-from specforge.data.template import TEMPLATE_REGISTRY  # noqa: E402
+from specforge.data.preprocessing import build_eagle3_dataset  # noqa: E402
 from specforge.utils import load_tokenizer  # noqa: E402
 
 
-PARSER_TYPES = {
-    "general": GeneralParser,
-    "thinking": ThinkingParser,
-    "glm": GLMParser,
-    "openai-harmony": HarmonyParser,
-}
-DEFAULT_NUM_WORKERS = min(8, os.cpu_count() or 1)
+LOGGER = logging.getLogger(__name__)
+DEFAULT_NUM_PROC = min(8, os.cpu_count() or 1)
 
 
 def positive_int(value: str) -> int:
@@ -64,10 +53,7 @@ def nonnegative_int(value: str) -> int:
 
 
 def comma_separated_positive_ints(value: str) -> list[int]:
-    try:
-        values = [positive_int(item.strip()) for item in value.split(",")]
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from exc
+    values = [positive_int(item.strip()) for item in value.split(",")]
     if not values:
         raise argparse.ArgumentTypeError("must contain at least one integer")
     return values
@@ -93,7 +79,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--draft-model-config",
         type=Path,
-        help="Read draft_vocab_size from this config when no size is passed",
+        help="Read vocab_size and the default draft_vocab_size from this config",
     )
     parser.add_argument(
         "--minimum-valid-tokens",
@@ -106,140 +92,94 @@ def parse_args() -> argparse.Namespace:
         help="Cap valid source rows before trainable-token filtering",
     )
     parser.add_argument(
-        "--num-workers",
+        "--build-dataset-num-proc",
         type=positive_int,
-        default=DEFAULT_NUM_WORKERS,
-        help=f"Tokenization threads (default: {DEFAULT_NUM_WORKERS})",
+        default=DEFAULT_NUM_PROC,
+        help=f"Dataset tokenization worker processes (default: {DEFAULT_NUM_PROC})",
     )
     parser.add_argument(
-        "--chunk-size",
-        type=positive_int,
-        default=256,
-        help="Lines submitted to the thread pool at a time (default: 256)",
+        "--dataset-cache-dir",
+        type=Path,
+        default=Path("./cache"),
+        help="Root for Hugging Face and processed-dataset caches",
     )
-    parser.add_argument("--no-progress", action="store_true")
     parser.add_argument("--trust-remote-code", action="store_true")
     return parser.parse_args()
 
 
-def build_parser(tokenizer, template_name: str):
-    try:
-        template = TEMPLATE_REGISTRY.get(template_name)
-    except KeyError as exc:
-        available = ", ".join(TEMPLATE_REGISTRY.get_all_template_names())
-        raise ValueError(
-            f"unknown chat template {template_name!r}; available: {available}"
-        ) from exc
-    parser_class = PARSER_TYPES.get(template.parser_type)
-    if parser_class is None:
-        raise ValueError(f"unsupported parser type {template.parser_type!r}")
-    return parser_class(tokenizer, template)
-
-
-def evaluate_line(
-    item: tuple[int, bytes],
-    *,
-    parser,
-    text_key: str,
-    max_length: int,
-    minimum_valid_tokens: Optional[int],
-) -> tuple[str, int, Optional[Counter], Optional[str]]:
-    line_number, line = item
-    size = len(line)
-    if not line.strip():
-        return "blank", size, None, None
-
-    try:
-        row = json.loads(line)
-        if not isinstance(row, dict):
-            raise ValueError("JSON root is not an object")
-        text = row.get(text_key)
-        if not isinstance(text, str) or not text:
-            raise ValueError(f"{text_key!r} must be a non-empty string")
-        input_ids, loss_mask = parser.parse(
-            text,
-            max_length,
-            preformatted=True,
-        )
-        trainable = int(loss_mask.sum().item())
-        if minimum_valid_tokens is not None and trainable < minimum_valid_tokens:
-            return "filtered", size, None, None
-        selected = input_ids[loss_mask.to(dtype=torch.bool)]
-        if selected.numel() == 0:
-            return "no-loss", size, Counter(), None
-        token_ids, frequencies = selected.unique(return_counts=True)
-        counts = Counter(
-            {
-                int(token_id): int(frequency)
-                for token_id, frequency in zip(
-                    token_ids.tolist(), frequencies.tolist()
+def iter_preformatted_rows(file_path: str, text_key: str):
+    """Yield valid preformatted rows without constructing Python line batches."""
+    with open(file_path, encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                LOGGER.warning("Line %d: invalid JSON; skipped: %s", line_number, exc)
+                continue
+            text = row.get(text_key) if isinstance(row, dict) else None
+            if not isinstance(text, str) or not text:
+                LOGGER.warning(
+                    "Line %d: %r must be a non-empty string; skipped",
+                    line_number,
+                    text_key,
                 )
-            }
-        )
-    except (json.JSONDecodeError, TypeError, UnicodeDecodeError, ValueError) as exc:
-        warning = f"WARNING line {line_number}: skipped: {exc}"
-        return "error", size, None, warning
-    return "included", size, counts, None
+                continue
+            yield {"text": text}
 
 
-def count_loss_tokens(
-    data_path: Path,
-    *,
-    parser,
-    text_key: str,
-    max_length: int,
-    minimum_valid_tokens: Optional[int],
-    num_samples: Optional[int],
-    num_workers: int,
-    chunk_size: int,
-    show_progress: bool,
-) -> tuple[Counter, dict[str, int]]:
-    counts: Counter = Counter()
-    stats = Counter()
-    source_rows = 0
-    worker = partial(
-        evaluate_line,
-        parser=parser,
-        text_key=text_key,
-        max_length=max_length,
-        minimum_valid_tokens=minimum_valid_tokens,
+def dataset_cache_key(args: argparse.Namespace, data_path: Path) -> str:
+    stat = data_path.stat()
+    identity = json.dumps(
+        {
+            "path": str(data_path),
+            "size": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+            "tokenizer": args.tokenizer_path,
+            "chat_template": args.chat_template,
+            "max_length": args.max_length,
+            "text_key": args.text_key,
+            "minimum_valid_tokens": args.minimum_valid_tokens,
+            "num_samples": args.num_samples,
+        },
+        sort_keys=True,
     )
+    return hashlib.sha256(identity.encode()).hexdigest()
 
-    with data_path.open("rb") as stream, ThreadPoolExecutor(
-        max_workers=num_workers
-    ) as executor, tqdm(
-        total=None if num_samples is not None else data_path.stat().st_size,
-        desc="Evaluating vocab mapping",
-        unit="B",
-        unit_scale=True,
-        disable=not show_progress,
-    ) as progress:
-        numbered_lines = enumerate(stream, 1)
-        while num_samples is None or source_rows < num_samples:
-            batch_size = chunk_size
-            if num_samples is not None:
-                batch_size = min(batch_size, num_samples - source_rows)
-            batch = list(islice(numbered_lines, batch_size))
-            if not batch:
-                break
 
-            for status, size, row_counts, warning in executor.map(worker, batch):
-                progress.update(size)
-                stats[status] += 1
-                if status == "blank":
-                    continue
-                if status == "error":
-                    tqdm.write(warning or "WARNING: skipped row", file=sys.stderr)
-                    continue
+def build_tokenized_dataset(
+    args: argparse.Namespace,
+    *,
+    data_path: Path,
+    tokenizer,
+):
+    """Run the same cached, process-based tokenization path as training."""
+    from datasets import Dataset
 
-                source_rows += 1
-                if row_counts:
-                    counts.update(row_counts)
-                if num_samples is not None and source_rows >= num_samples:
-                    break
-
-    stats["source"] = source_rows
-    return counts, dict(stats)
+    cache_root = args.dataset_cache_dir.expanduser().resolve()
+    dataset = Dataset.from_generator(
+        generator=iter_preformatted_rows,
+        gen_kwargs={"file_path": str(data_path), "text_key": args.text_key},
+        cache_dir=str(cache_root / "hf_dataset"),
+        num_proc=min(args.build_dataset_num_proc, 32),
+    )
+    source_rows = len(dataset)
+    if args.num_samples is not None:
+        dataset = dataset.select(range(min(args.num_samples, source_rows)))
+    selected_rows = len(dataset)
+    processed = build_eagle3_dataset(
+        dataset=dataset,
+        tokenizer=tokenizer,
+        chat_template=args.chat_template,
+        max_length=args.max_length,
+        cache_dir=str(cache_root / "processed_dataset"),
+        cache_key=dataset_cache_key(args, data_path),
+        is_preformatted=True,
+        num_proc=args.build_dataset_num_proc,
+        minimum_valid_tokens=args.minimum_valid_tokens,
+    )
+    return processed, source_rows, selected_rows
 
 
 def load_mapping(path: Path) -> tuple[torch.Tensor, torch.Tensor]:
@@ -255,6 +195,57 @@ def load_mapping(path: Path) -> tuple[torch.Tensor, torch.Tensor]:
         raise ValueError(f"vocab mapping {path} must contain tensor t2d and d2t")
     validate_vocab_mapping_consistency(t2d, d2t)
     return t2d.to(dtype=torch.bool, device="cpu"), d2t.to(device="cpu")
+
+
+def load_draft_config(path: Optional[Path]) -> dict:
+    if path is None:
+        return {}
+    try:
+        payload = json.loads(path.expanduser().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot read draft model config: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"draft model config {path} must contain an object")
+    return payload
+
+
+def resolve_draft_sizes(args: argparse.Namespace, config: dict) -> list[int]:
+    if args.draft_vocab_size:
+        return args.draft_vocab_size
+    if not config:
+        return []
+    value = config.get("draft_vocab_size")
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(
+            f"{args.draft_model_config} has no positive draft_vocab_size"
+        )
+    return [value]
+
+
+def resolve_vocab_size(
+    *,
+    tokenizer,
+    config: dict,
+    t2d: Optional[torch.Tensor],
+) -> int:
+    candidates = []
+    if t2d is not None:
+        candidates.append(("mapping", t2d.numel()))
+    configured = config.get("vocab_size")
+    if configured is not None:
+        if (
+            isinstance(configured, bool)
+            or not isinstance(configured, int)
+            or configured <= 0
+        ):
+            raise ValueError("draft model config vocab_size must be a positive integer")
+        candidates.append(("draft config", configured))
+    if len({size for _, size in candidates}) > 1:
+        details = ", ".join(f"{source}={size}" for source, size in candidates)
+        raise ValueError(f"vocabulary sizes disagree: {details}")
+    if candidates:
+        return candidates[0][1]
+    return len(tokenizer)
 
 
 def mapping_coverage(counts: Counter, selected_ids: set[int]) -> tuple[int, int]:
@@ -275,8 +266,6 @@ def print_coverage(
     total_occurrences = sum(counts.values())
     total_distinct = len(counts)
     mapped_occurrences, mapped_distinct = mapping_coverage(counts, selected_ids)
-    occurrence_rate = mapped_occurrences / total_occurrences
-    distinct_rate = mapped_distinct / total_distinct
     print(f"\n{label}")
     print(
         f"  selected vocabulary tokens : "
@@ -284,28 +273,10 @@ def print_coverage(
     )
     print(f"  mapped training tokens      : {mapped_occurrences:,}")
     print(f"  unmapped training tokens    : {total_occurrences - mapped_occurrences:,}")
+    occurrence_rate = mapped_occurrences / total_occurrences
     print(f"  token-frequency mapping rate: {occurrence_rate:.4%}")
     print(f"  mapped distinct tokens      : {mapped_distinct:,} / {total_distinct:,}")
-    print(f"  distinct-token mapping rate : {distinct_rate:.4%}")
-
-
-def resolve_draft_sizes(args: argparse.Namespace) -> list[int]:
-    if args.draft_vocab_size:
-        return args.draft_vocab_size
-    if args.draft_model_config is None:
-        return []
-    try:
-        config = json.loads(
-            args.draft_model_config.expanduser().read_text(encoding="utf-8")
-        )
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"cannot read draft model config: {exc}") from exc
-    value = config.get("draft_vocab_size") if isinstance(config, dict) else None
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(
-            f"{args.draft_model_config} has no positive draft_vocab_size"
-        )
-    return [value]
+    print(f"  distinct-token mapping rate : {mapped_distinct / total_distinct:.4%}")
 
 
 def main() -> int:
@@ -321,52 +292,46 @@ def main() -> int:
             "--draft-model-config"
         )
 
-    tokenizer = load_tokenizer(
-        args.tokenizer_path,
-        trust_remote_code=args.trust_remote_code,
-    )
     try:
-        conversation_parser = build_parser(tokenizer, args.chat_template)
-        draft_sizes = resolve_draft_sizes(args)
+        config = load_draft_config(args.draft_model_config)
+        draft_sizes = resolve_draft_sizes(args, config)
+        t2d = None
+        mapping_path = None
+        if args.vocab_mapping_path is not None:
+            mapping_path = args.vocab_mapping_path.expanduser().resolve()
+            t2d, _d2t = load_mapping(mapping_path)
+        tokenizer = load_tokenizer(
+            args.tokenizer_path,
+            trust_remote_code=args.trust_remote_code,
+        )
+        vocab_size = resolve_vocab_size(tokenizer=tokenizer, config=config, t2d=t2d)
+        for size in draft_sizes:
+            if size > vocab_size:
+                raise ValueError(
+                    f"draft_vocab_size {size} exceeds vocabulary size {vocab_size}"
+                )
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
 
-    counts, stats = count_loss_tokens(
-        data_path,
-        parser=conversation_parser,
-        text_key=args.text_key,
-        max_length=args.max_length,
-        minimum_valid_tokens=args.minimum_valid_tokens,
-        num_samples=args.num_samples,
-        num_workers=args.num_workers,
-        chunk_size=args.chunk_size,
-        show_progress=not args.no_progress,
+    processed, source_rows, selected_rows = build_tokenized_dataset(
+        args,
+        data_path=data_path,
+        tokenizer=tokenizer,
     )
+    counts = tally_loss_tokens(processed, vocab_size=vocab_size)
     total_tokens = sum(counts.values())
     if total_tokens == 0:
         raise SystemExit("no loss-bearing tokens were found")
 
     print("Preformatted vocabulary-mapping evaluation")
-    print(f"  dataset                    : {data_path}")
-    print(f"  source rows evaluated       : {stats.get('source', 0):,}")
-    print(f"  included rows               : {stats.get('included', 0):,}")
-    print(f"  rows with zero loss tokens  : {stats.get('no-loss', 0):,}")
-    print(f"  filtered rows               : {stats.get('filtered', 0):,}")
-    print(f"  blank / skipped rows        : {stats.get('blank', 0):,} / {stats.get('error', 0):,}")
+    print(f"  dataset                     : {data_path}")
+    print(f"  valid source rows           : {source_rows:,}")
+    print(f"  source rows selected        : {selected_rows:,}")
+    print(f"  rows after token filtering  : {len(processed):,}")
     print(f"  loss-bearing tokens         : {total_tokens:,}")
     print(f"  distinct loss-bearing tokens: {len(counts):,}")
 
-    if args.vocab_mapping_path is not None:
-        mapping_path = args.vocab_mapping_path.expanduser().resolve()
-        try:
-            t2d, _d2t = load_mapping(mapping_path)
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from exc
-        invalid = [token_id for token_id in counts if token_id >= t2d.numel()]
-        if invalid:
-            raise SystemExit(
-                f"dataset token id {max(invalid)} exceeds t2d size {t2d.numel()}"
-            )
+    if t2d is not None:
         selected_ids = set(torch.nonzero(t2d, as_tuple=False).flatten().tolist())
         print_coverage(
             label=f"Existing mapping: {mapping_path}",
