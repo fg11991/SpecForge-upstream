@@ -278,9 +278,13 @@ TEMPLATE_REGISTRY.register(
     ),
 )
 
-# DeepSeek-V4 retains the User/Assistant/EOS boundary tokens, but its official
-# encoder owns the system prompt and inserts the thinking-mode delimiter. Keep
-# the delimiter outside supervised assistant content when it is present.
+# DeepSeek-V4 checkpoints ship no Jinja chat template: vLLM's deepseek_v4
+# tokenizer mode renders every request with its own encoder, vendored as
+# specforge/data/encoding_dsv4.py, and the "deepseek-v4" parser renders
+# training data through it the way vLLM handles a request. The encoder
+# closes each user turn with `<｜Assistant｜>` plus a prompt-side `<think>` or
+# `</think>`; supervision starts after that delimiter and keeps the `</think>`
+# the model emits after its own reasoning.
 TEMPLATE_REGISTRY.register(
     name="deepseek-v4",
     template=ChatTemplate(
@@ -288,7 +292,8 @@ TEMPLATE_REGISTRY.register(
         user_header="<｜User｜>",
         system_prompt=None,
         end_of_turn_token="<｜end▁of▁sentence｜>",
-        ignore_token=["<think>", "</think>"],
+        parser_type="deepseek-v4",
+        assistant_pattern_type="deepseek-v4",
     ),
 )
 
