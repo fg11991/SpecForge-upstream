@@ -1191,3 +1191,130 @@ class ContextWindowGatherTest(unittest.TestCase):
         self.assertEqual(
             tuple(out.shape), (1, blocks * block, config.hidden_size)
         )
+
+
+class ContextBeyondWindowTest(unittest.TestCase):
+    """The drafter reads only the sliding window before each block.
+
+    DSpark stages are SWA-only (compress_ratios[43:46] == 0, no compressor or
+    indexer), so a block sees the ``sliding_window`` target states before its
+    first position plus its own tokens. Everything the full prefix contributes
+    already lives inside those target hidden states. These tests pin that down
+    numerically: rows further back change nothing, and dropping them only moves
+    RoPE angles, which the relative rotation cancels up to rounding.
+    """
+
+    def setUp(self):
+        torch.manual_seed(61)
+        self.config = tiny_config()
+        self.window = self.config.sliding_window
+        self.block = self.config.dspark_block_size
+        self.width = self.config.hidden_size
+        self.draft = DeepseekV4DSparkDraftModel(self.config).eval()
+
+    def _draft(self, target, noise, anchors):
+        length = target.shape[1]
+        draft_positions = anchors[:, None] + 1 + torch.arange(self.block)
+        positions = torch.cat(
+            (torch.arange(length), draft_positions.reshape(-1))
+        ).unsqueeze(0)
+        with torch.no_grad():
+            return self.draft(
+                position_ids=positions,
+                noise_embedding=noise,
+                target_hidden=target,
+            )
+
+    def _case(self, length):
+        anchors = torch.tensor([length - 10, length - 6, length - 3])
+        target = torch.randn(1, length, 3 * self.width)
+        noise = torch.randn(1, len(anchors) * self.block, self.width)
+        return anchors, target, noise
+
+    def test_rows_before_the_window_do_not_change_the_output(self):
+        anchors, target, noise = self._case(40)
+        first_read = int(anchors[0]) - self.window + 1
+        perturbed = target.clone()
+        perturbed[:, :first_read] = torch.randn_like(perturbed[:, :first_read]) * 100
+
+        assert_close(
+            self._draft(perturbed, noise, anchors),
+            self._draft(target, noise, anchors),
+            rtol=0,
+            atol=0,
+        )
+
+    def test_a_row_inside_the_window_does_change_the_output(self):
+        anchors, target, noise = self._case(40)
+        first_read = int(anchors[0]) - self.window + 1
+        perturbed = target.clone()
+        perturbed[:, first_read] += 1
+
+        difference = self._draft(perturbed, noise, anchors) - self._draft(
+            target, noise, anchors
+        )
+        self.assertGreater(difference.abs().max().item(), 1e-4)
+
+    def test_dropping_the_prefix_and_renumbering_positions_matches(self):
+        anchors, target, noise = self._case(512)
+        start = int(anchors[0]) - self.window + 1
+
+        assert_close(
+            self._draft(target[:, start:], noise, anchors - start),
+            self._draft(target, noise, anchors),
+            rtol=0,
+            atol=1e-5,
+        )
+
+    def test_objective_ignores_tokens_a_window_before_supervision(self):
+        config = self.config
+        lm_head = nn.Linear(self.width, config.vocab_size, bias=False)
+        embedding = nn.Embedding(config.vocab_size, self.width)
+        model = OnlineDSparkModel(
+            draft_model=self.draft,
+            target_lm_head=lm_head,
+            target_embed_tokens=embedding,
+            mask_token_id=config.dspark_noise_token_id,
+            block_size=self.block,
+            attention_backend="eager",
+            # More than the supervised positions: every one becomes an anchor,
+            # so the anchor set does not depend on the random draw.
+            num_anchors=64,
+            objective_chunk_blocks=2,
+        )
+        length, supervised_from = 40, 30
+        input_ids = torch.randint(0, config.vocab_size - 1, (1, length))
+        hidden = torch.randn(1, length, 3 * self.width)
+        target_last = torch.randn(1, length, self.width)
+        loss_mask = torch.zeros(1, length)
+        loss_mask[:, supervised_from:] = 1
+
+        def loss(ids, states, mask, last):
+            torch.manual_seed(5)
+            with torch.no_grad():
+                return model(
+                    input_ids=ids,
+                    hidden_states=states,
+                    loss_mask=mask,
+                    target_last_hidden_states=last,
+                )[0]
+
+        reference = loss(input_ids, hidden, loss_mask, target_last)
+        cut = supervised_from - self.window
+        ids, states, last = input_ids.clone(), hidden.clone(), target_last.clone()
+        ids[:, :cut] = torch.randint(0, config.vocab_size - 1, (1, cut))
+        states[:, :cut] = torch.randn(1, cut, 3 * self.width) * 50
+        last[:, :cut] = torch.randn(1, cut, self.width) * 50
+
+        assert_close(loss(ids, states, loss_mask, last), reference, rtol=0, atol=0)
+        assert_close(
+            loss(
+                input_ids[:, cut:],
+                hidden[:, cut:],
+                loss_mask[:, cut:],
+                target_last[:, cut:],
+            ),
+            reference,
+            rtol=0,
+            atol=1e-6,
+        )
