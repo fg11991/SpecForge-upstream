@@ -591,6 +591,15 @@ class TrainingConfig(StrictConfigModel):
     dspark_ce_loss_alpha: float = 0.1
     dspark_l1_loss_alpha: float = 0.9
     dspark_confidence_head_alpha: float = 1.0
+    #: DeepSeek-V4 DSpark parameters left out of training. ``all`` trains every
+    #: default-trainable parameter; ``freeze_routed_experts`` freezes the 256
+    #: routed experts of every stage (19.3B of 19.8B);
+    #: ``freeze_routed_experts_and_router`` also freezes the router weight and
+    #: its noaux_tc bias correction. Embedding and draft head stay frozen in all
+    #: three. Checkpoint keys are unchanged.
+    dspark_finetune_scope: Literal[
+        "all", "freeze_routed_experts", "freeze_routed_experts_and_router"
+    ] = "all"
     #: P-EAGLE COD sampling/model knobs.
     num_depths: int = Field(default=8, gt=0)
     down_sample_ratio: float = 0.8
@@ -652,6 +661,11 @@ class TrainingConfig(StrictConfigModel):
             raise ValueError(
                 "training.expert_parallel_size>1 is currently supported only "
                 "for training.strategy=dspark"
+            )
+        if self.dspark_finetune_scope != "all" and self.strategy != "dspark":
+            raise ValueError(
+                "training.dspark_finetune_scope applies only to "
+                "training.strategy=dspark"
             )
         return self
 

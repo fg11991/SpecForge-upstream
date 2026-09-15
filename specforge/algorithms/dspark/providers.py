@@ -86,13 +86,53 @@ def resume_contract(_config, draft_model, training_model):
     # the offline mapping is installed and cannot see it.
     if getattr(draft_model, "use_draft_vocab", False):
         contract["dspark_draft_vocab_size"] = int(draft_model.draft_vocab_size)
+    # Recorded only when something is frozen, for the same reason: every
+    # earlier checkpoint trained all parameters and must stay resumable. A
+    # frozen-scope checkpoint resumed with scope=all is still refused, by the
+    # optimizer's fp32 master count.
+    scope = getattr(
+        getattr(_config, "training", None), "dspark_finetune_scope", "all"
+    )
+    if scope != "all":
+        contract["dspark_finetune_scope"] = str(scope)
     return contract
 
 
 def build_draft(config, draft_config):
     from specforge.algorithms.model_providers import build_registered_draft
 
-    return build_registered_draft(config, draft_config)
+    draft_model = build_registered_draft(config, draft_config)
+    scope = config.training.dspark_finetune_scope
+    if scope != "all":
+        apply_scope = getattr(draft_model, "apply_finetune_scope", None)
+        if apply_scope is None:
+            raise ValueError(
+                f"training.dspark_finetune_scope={scope!r} requires "
+                f"{DEEPSEEK_V4_DRAFT_ARCHITECTURE}, but the draft config builds "
+                f"{type(draft_model).__name__}"
+            )
+        # After the warm start, before the backend wraps the model and the
+        # optimizer collects requires_grad parameters.
+        apply_scope(scope)
+        _log_finetune_scope(scope, draft_model)
+    return draft_model
+
+
+def _log_finetune_scope(scope, draft_model):
+    import logging
+
+    trainable = sum(
+        p.numel() for p in draft_model.parameters() if p.requires_grad
+    )
+    total = sum(p.numel() for p in draft_model.parameters())
+    logging.getLogger(__name__).info(
+        "dspark_finetune_scope=%s: %d of %d parameters on this rank are "
+        "trainable (%d frozen)",
+        scope,
+        trainable,
+        total,
+        total - trainable,
+    )
 
 
 def build_training_model(config, draft_model, draft_config, target_config, tokenizer):

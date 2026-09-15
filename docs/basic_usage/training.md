@@ -446,6 +446,17 @@ bf16 expert weights. Such a checkpoint still exports, and still warm-starts a
 new run through `model.draft_checkpoint_path`, but `training.resume_from`
 rejects it rather than restarting AdamW and the warmup at a restored step.
 
+`training.dspark_finetune_scope` decides which DeepSeek-V4 DSpark parameters train.
+- `freeze_routed_experts` freezes the 256 routed experts of every stage, which
+  hold 19.3B of the 19.8B trainable parameters. Attention, shared experts,
+  router, mHC, `main_proj` and the heads keep training, and the frozen experts
+  still pass their input gradient back.
+- `freeze_routed_experts_and_router` additionally freezes the router weight and
+  its load-balancing bias, so expert selection stays exactly as released.
+
+The frozen experts are still saved, so export is unchanged. A checkpoint resumes
+only under the scope it was trained with.
+
 Local offline runs restore draft weights, optimizer/scheduler, epoch/step/data
 position, and per-rank RNG. Offline disaggregated consumers have the same
 checkpoint contract. For a local offline run, override

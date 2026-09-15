@@ -604,6 +604,14 @@ class DeepseekV4DSparkAttention(nn.Module):
 # below a logit of about -27.6 where the expert has no routing weight anyway.
 _SQRT_SOFTPLUS_FLOOR = 1e-12
 
+#: Values of ``training.dspark_finetune_scope``, see
+#: ``DeepseekV4DSparkDraftModel.apply_finetune_scope``.
+DSPARK_FINETUNE_SCOPES = (
+    "all",
+    "freeze_routed_experts",
+    "freeze_routed_experts_and_router",
+)
+
 
 class DeepseekV4Gate(nn.Module):
     def __init__(self, config: DeepseekV4DSparkConfig) -> None:
@@ -1237,6 +1245,43 @@ class DeepseekV4DSparkDraftModel(DraftVocabMappingMixin, PreTrainedModel):
         """The drafter's own output head, distinct from the target's."""
 
         return self.mtp[-1].head
+
+    def apply_finetune_scope(self, scope: str) -> None:
+        """Freeze what ``training.dspark_finetune_scope`` leaves out of training.
+
+        The routed experts are 19.3B of the drafter's 19.8B trainable
+        parameters. Freezing them removes their weight gradients, fp32 masters
+        and Adam moments; their forward and the input gradient they pass back
+        to attention, router and shared expert remain. Only ``False`` is ever
+        written, so the embedding and head the constructor froze stay frozen
+        and the call is idempotent.
+
+        The frozen experts keep their ``_specforge_rank_local_parameters``
+        marker. The optimizer reads it to tell replicated gradients from
+        rank-local ones; without any marked parameter it would treat every
+        replicated gradient as rank-local and inflate the EP norm by
+        ``sqrt(ep_size)``.
+
+        ``freeze_routed_experts_and_router`` also freezes the router weight and
+        stops the noaux_tc correction, so expert selection is exactly the
+        released one. Freezing the weight alone would still let ``gate.bias``
+        move the routes.
+        """
+
+        if scope not in DSPARK_FINETUNE_SCOPES:
+            raise ValueError(
+                f"unknown DSpark finetune scope {scope!r}; expected one of "
+                f"{DSPARK_FINETUNE_SCOPES}"
+            )
+        if scope == "all":
+            return
+        for block in self.mtp:
+            for expert in block.ffn.experts:
+                if expert is not None:
+                    expert.requires_grad_(False)
+            if scope == "freeze_routed_experts_and_router":
+                block.ffn.gate.requires_grad_(False)
+                block.ffn.gate.bias_update_rate = 0.0
 
     def _project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         if target_hidden.ndim == 5:
