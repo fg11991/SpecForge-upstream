@@ -13,6 +13,7 @@
 | `04_训练OOM定位_多机FSDP与DDP.md` | 7.44 GiB OOM 的根因（两机 FSDP）、FSDP 在 EP 下的正确性问题、DDP 方案与实测 |
 | `05_checkpoint保存导出与优化器状态开关.md` | checkpoint 布局、两机 480 G 的来源、导出链路与内存、`training.save_optimizer_state` |
 | `06_上机踩坑与诊断脚本.md` | 目录权限导致数据集为空、续行漏 `\` 导致参数丢失、诊断环境变量、样本统计脚本 |
+| `07_冻结路由专家开关.md` | `training.dspark_finetune_scope`：冻结 routed experts（可选连同 router），实现、测试、显存/速度估算、验证方案 |
 
 ## 代码改动（按提交）
 
@@ -21,6 +22,7 @@
 3. `feat: estimate the disk an offline DSpark feature run needs`：`scripts/estimate_offline_storage.py`
 4. `test: pin that the DeepSeek-V4 DSpark drafter reads only its window`：`ContextBeyondWindowTest`
 5. `feat: let a checkpoint leave the optimizer state out`：`training.save_optimizer_state`
+6. `feat: train DeepSeek-V4 DSpark with its routed experts frozen`：`training.dspark_finetune_scope`
 
 ## 当前可用流程
 
@@ -104,4 +106,5 @@ torchrun \
 - 训练时只保留窗口内的行 / 先取窗口再做 `main_proj`，让显存不随 T 增长，也避免 last-turn 样本被截掉监督（03 文档第 5、7 节）。
 - EP 下只由 draft-DP leader 保存优化器状态（05 文档第 5 节）。
 - backward 耗时约为 forward 的 6~7 倍，还没拆分定位（04 文档第 6 节）。
-- 只调 qk、冻结专家的方案对比（03 文档第 6 节）。
+- 冻结专家的开关已实现（07 文档），还没有上机实测显存/速度，也没有和全量版做 SpecAcc 对比。
+- FSDP 修复排在冻结专家开关验证之后。冻结后可训练参数全部是复制参数，届时要重新评估 FSDP 的问题。
