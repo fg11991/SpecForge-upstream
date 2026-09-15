@@ -602,6 +602,11 @@ class TrainingConfig(StrictConfigModel):
     log_interval: int = Field(default=50, gt=0)
     #: CheckpointManager rotation: keep the newest N checkpoints (0 = keep all).
     max_checkpoints: int = Field(default=0, ge=0)
+    #: Write optimizer state (fp32 masters, Adam moments, scheduler) into each
+    #: checkpoint. ``False`` keeps draft weights, step counters and RNG only:
+    #: the checkpoint still exports and warm-starts through
+    #: ``model.draft_checkpoint_path``, but ``resume_from`` refuses it.
+    save_optimizer_state: bool = True
     #: Offline EAGLE3 teacher projection without materializing full-vocab fp32
     #: logits. Exact, but trades additional head passes for lower peak memory.
     compact_teacher: bool = False

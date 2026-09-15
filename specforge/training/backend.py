@@ -180,7 +180,7 @@ class TrainingBackend(abc.ABC):
     def step(self) -> Optional[torch.Tensor]: ...
 
     @abc.abstractmethod
-    def state_dict(self) -> dict: ...
+    def state_dict(self, *, include_optimizer: bool = True) -> dict: ...
 
     @abc.abstractmethod
     def load_state_dict(self, state: dict) -> None: ...
@@ -474,19 +474,22 @@ class FSDPTrainingBackend(TrainingBackend):
                     after_step(self.parallel_config.fsdp_process_group)
         return grad_norm
 
-    def state_dict(self) -> dict:
+    def state_dict(self, *, include_optimizer: bool = True) -> dict:
         """Full training state ``{"model", "optimizer", "rng"}`` for resume.
 
         ``model`` is gathered rank0-only (``{}`` on other ranks when wrapped).
         FSDP optimizer state is rank-local; DDP optimizer state is replicated.
-        RNG state is always rank-local.
+        RNG state is always rank-local. ``include_optimizer=False`` leaves
+        ``optimizer`` as ``None`` without building it.
         """
         if self.module is None:
             raise RuntimeError("state_dict called before prepare_model")
         return {
             "model": self._module_state_dict(),
             "optimizer": (
-                self.optimizer.state_dict() if self.optimizer is not None else None
+                self.optimizer.state_dict()
+                if include_optimizer and self.optimizer is not None
+                else None
             ),
             "rng": self._rng_state(),
         }

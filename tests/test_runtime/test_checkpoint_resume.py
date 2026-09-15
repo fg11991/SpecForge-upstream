@@ -171,6 +171,7 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
         spec_name="eagle3",
         max_grad_norm=1.0,
         total_steps=100,
+        save_optimizer_state=True,
     ):
         from specforge.optimizer import BF16Optimizer
         from specforge.runtime.control_plane import DataFlowController
@@ -215,6 +216,7 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
                 resume_from=resume_from,
                 checkpoint_extra=checkpoint_extra,
                 strategy_kwargs=strategy_kwargs,
+                save_optimizer_state=save_optimizer_state,
             )
         return trainer, model, seen
 
@@ -288,6 +290,67 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
         self.assertEqual(t3.fit(), 2)
         self.assertEqual(seen3, [])
         self.assertTrue(torch.equal(model3.draft_model.w.detach(), w_cut))
+
+    def test_checkpoint_without_optimizer_state_exports_but_does_not_resume(self):
+        from specforge.export.checkpoint_io import resolve_training_state
+
+        workdir = tempfile.mkdtemp(prefix="trainer_no_optimizer_")
+        feat_dir = _write_feature_files(os.path.join(workdir, "features"), n=8)
+        out = os.path.join(workdir, "out")
+        trainer, model, _ = self._make_trainer(
+            out, feat_dir=feat_dir, max_steps=2, save_optimizer_state=False
+        )
+
+        def refuse():
+            raise AssertionError("optimizer state must not be built when skipped")
+
+        # Building the optimizer state copies every fp32 master to the host;
+        # skipping it has to mean never calling it, not discarding the result.
+        trainer.backend.optimizer.state_dict = refuse
+        self.assertEqual(trainer.fit(), 2)
+
+        checkpoint_dir = os.path.realpath(os.path.join(out, "rz-latest"))
+        shared = torch.load(
+            os.path.join(checkpoint_dir, "training_state.pt"), weights_only=False
+        )
+        rank = torch.load(
+            os.path.join(checkpoint_dir, "training_state_rank0.pt"),
+            weights_only=False,
+        )
+        self.assertIs(shared["optimizer_state_saved"], False)
+        self.assertNotIn("replicated_optimizer_state", shared)
+        self.assertIsNone(rank["optimizer"])
+        self.assertIn("rng", rank)
+
+        exported = resolve_training_state(checkpoint_dir)
+        self.assertTrue(
+            torch.equal(exported["draft_state_dict"]["w"], model.draft_model.w.detach())
+        )
+
+        with self.assertRaisesRegex(ValueError, "save_optimizer_state=false"):
+            self._make_trainer(
+                out,
+                feat_dir=feat_dir,
+                max_steps=4,
+                resume_from=f"file://{checkpoint_dir}",
+            )
+
+    def test_default_checkpoint_records_that_optimizer_state_was_saved(self):
+        workdir = tempfile.mkdtemp(prefix="trainer_with_optimizer_")
+        feat_dir = _write_feature_files(os.path.join(workdir, "features"), n=4)
+        out = os.path.join(workdir, "out")
+        trainer, _, _ = self._make_trainer(out, feat_dir=feat_dir, max_steps=1)
+        self.assertEqual(trainer.fit(), 1)
+        checkpoint_dir = os.path.realpath(os.path.join(out, "rz-latest"))
+        shared = torch.load(
+            os.path.join(checkpoint_dir, "training_state.pt"), weights_only=False
+        )
+        rank = torch.load(
+            os.path.join(checkpoint_dir, "training_state_rank0.pt"),
+            weights_only=False,
+        )
+        self.assertIs(shared["optimizer_state_saved"], True)
+        self.assertIsNotNone(rank["optimizer"])
 
     def test_resume_validation_fails_fast(self):
         workdir = tempfile.mkdtemp(prefix="trainer_resume_bad_")

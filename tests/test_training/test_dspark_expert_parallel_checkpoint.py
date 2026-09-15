@@ -51,6 +51,59 @@ class TestDSparkExpertParallelCheckpoint(unittest.TestCase):
         self.assertIn("mtp.0.ffn.experts.0.w1.weight", state["draft_state_dict"])
         self.assertIn("mtp.0.ffn.experts.1.w1.weight", state["draft_state_dict"])
 
+    def test_two_data_parallel_replicas_export_from_the_leaders_alone(self):
+        # EP=2 x DP=2, as a DDP run writes it: only the draft-DP leaders
+        # (global ranks 0 and 1) carry their expert shard; the replicas on the
+        # second node write optimizer and RNG state with no draft weights.
+        # The same layout with save_optimizer_state=false has no optimizer.
+        for optimizer in ({"state": {}}, None):
+            with self.subTest(optimizer_saved=optimizer is not None), \
+                    tempfile.TemporaryDirectory() as directory:
+                torch.save(
+                    {
+                        "strategy": "dspark",
+                        "expert_parallel_size": 2,
+                        "n_routed_experts": 2,
+                        "dspark_num_layers": 1,
+                        "optimizer_state_saved": optimizer is not None,
+                        "draft_state_dict": {
+                            "mtp.0.attn.wq_a.weight": torch.ones(2, 2)
+                        },
+                    },
+                    os.path.join(directory, STATE_FILE),
+                )
+                for rank in range(4):
+                    leader = rank < 2
+                    torch.save(
+                        {
+                            "optimizer": optimizer,
+                            "rng": {},
+                            "draft_state_dict": (
+                                self._expert_state(0, rank, float(rank))
+                                if leader
+                                else None
+                            ),
+                        },
+                        os.path.join(directory, f"training_state_rank{rank}.pt"),
+                    )
+
+                draft = resolve_training_state(directory)["draft_state_dict"]
+
+            self.assertEqual(
+                sorted(draft),
+                sorted(
+                    ["mtp.0.attn.wq_a.weight"]
+                    + [
+                        f"mtp.0.ffn.experts.{expert}.{weight}.weight"
+                        for expert in range(2)
+                        for weight in ("w1", "w2", "w3")
+                    ]
+                ),
+            )
+            self.assertTrue(
+                torch.equal(draft["mtp.0.ffn.experts.1.w1.weight"], torch.tensor([1.0]))
+            )
+
     def test_consolidation_rejects_missing_expert_rank_shard(self):
         with tempfile.TemporaryDirectory() as directory:
             shared = {

@@ -439,6 +439,13 @@ Mooncake/SGLang prerequisites, freshness rules, and both launch forms.
 even when `save_interval` is zero or the final step is not an interval boundary.
 The `<run_id>-latest` symlink resolves to the newest complete checkpoint.
 
+`training.save_optimizer_state=false` leaves the optimizer out of every
+checkpoint. On an expert-parallel DeepSeek-V4 DSpark run that state is most of
+the bytes: each rank's fp32 masters and Adam moments are about six times its
+bf16 expert weights. Such a checkpoint still exports, and still warm-starts a
+new run through `model.draft_checkpoint_path`, but `training.resume_from`
+rejects it rather than restarting AdamW and the warmup at a restored step.
+
 Local offline runs restore draft weights, optimizer/scheduler, epoch/step/data
 position, and per-rank RNG. Offline disaggregated consumers have the same
 checkpoint contract. For a local offline run, override

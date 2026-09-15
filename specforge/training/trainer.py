@@ -109,6 +109,7 @@ class Trainer:
         dataset_size: Optional[int] = None,
         checkpoint_extra: Optional[dict] = None,
         max_checkpoints: int = 0,
+        save_optimizer_state: bool = True,
         tp_size: int = 1,
         expert_parallel_size: int = 1,
         sp_ulysses_size: int = 1,
@@ -300,6 +301,17 @@ class Trainer:
                 raise ValueError(
                     f"checkpoint {resume_from} was written by strategy "
                     f"{saved_strategy!r}; this run trains {algorithm_name!r}"
+                )
+            if state.get("optimizer_state_saved") is False:
+                # Without the moments, masters and scheduler, "resuming" would
+                # restart AdamW and the warmup at a restored global_step: a
+                # different run that looks like a continuation.
+                raise ValueError(
+                    f"checkpoint {resume_from} was saved with "
+                    "training.save_optimizer_state=false and holds no optimizer "
+                    "state, so it cannot be resumed; start a new run with "
+                    "model.draft_checkpoint_path pointing at it to warm-start "
+                    "from its weights"
                 )
             import torch.distributed as dist
 
@@ -508,6 +520,7 @@ class Trainer:
                 output_dir, run_id, max_checkpoints=max_checkpoints
             ),
             checkpoint_extra=persisted_contract,
+            save_optimizer_state=save_optimizer_state,
             start_step=resume["global_step"] if resume else 0,
             start_epoch=resume["epoch"] if resume else 0,
             start_batch=resume["epoch_batch"] if resume else 0,

@@ -542,6 +542,7 @@ class TrainerController:
         data_prepositioned: bool = False,
         checkpoint_manager: Optional[Any] = None,
         checkpoint_extra: Optional[Dict[str, Any]] = None,
+        save_optimizer_state: bool = True,
         profiling_options=None,
     ) -> None:
         if (start_batch == 0) != (start_samples == 0):
@@ -554,6 +555,7 @@ class TrainerController:
         self.run_id = run_id
         self.output_dir = output_dir
         self.save_interval = save_interval
+        self.save_optimizer_state = save_optimizer_state
         self.eval_interval = eval_interval
         self.eval_data_factory = eval_data_factory
         self.log_interval = log_interval
@@ -881,9 +883,14 @@ class TrainerController:
         # Every rank participates: FSDP model gathering is collective and every
         # rank persists its RNG. Sharded optimizer state stays rank-local; the
         # identical DDP optimizer is written once in the shared rank0 payload.
-        full = self.core.backend.state_dict()
+        if self.save_optimizer_state:
+            full = self.core.backend.state_dict()
+        else:
+            # Skip the optimizer's state_dict() entirely rather than dropping
+            # it afterwards: building it copies every fp32 master to the host.
+            full = self.core.backend.state_dict(include_optimizer=False)
         mgr = self._checkpoint_manager()
-        replicated_optimizer = bool(
+        replicated_optimizer = self.save_optimizer_state and bool(
             getattr(self.core.backend, "optimizer_state_is_replicated", False)
         )
         shared = None
@@ -923,6 +930,7 @@ class TrainerController:
                     if torch.distributed.is_initialized()
                     else 1
                 ),
+                "optimizer_state_saved": self.save_optimizer_state,
                 **self.checkpoint_extra,
             }
             if replicated_optimizer:
