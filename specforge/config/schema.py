@@ -150,6 +150,9 @@ class DataConfig(StrictConfigModel):
     #: Ordered background feature-loader workers. ``None`` preserves the
     #: former strategy defaults (EAGLE/P-EAGLE=4, DFlash-family=8).
     dataloader_num_workers: Optional[int] = Field(default=None, ge=0)
+    #: Per trainer process, tolerate this many unique corrupt local-offline
+    #: feature files by substituting a known-good sample. Zero is fail-fast.
+    max_corrupt_offline_samples: int = Field(default=0, ge=0)
     cache_dir: str = "./cache"
     cache_key: Optional[str] = None
     max_prompts: Optional[int] = Field(default=None, ge=0)

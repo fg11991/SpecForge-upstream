@@ -445,6 +445,30 @@ class PrepareHiddenStatesSerializationTest(unittest.TestCase):
             self.assertIn("hidden_states", warning)
             self.assertIn(str(output_file), warning)
 
+    def test_interrupted_compressed_write_never_publishes_a_partial_file(self):
+        generator = self._generator(compress=True)
+        record = {"input_ids": torch.tensor([1, 2, 3])}
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            output_file = Path(temporary_directory) / "sample.ckpt.gz"
+            output_file.write_bytes(b"previous-complete-file")
+
+            def interrupted_save(_record, stream):
+                stream.write(b"partial")
+                raise OSError("disk write interrupted")
+
+            with (
+                mock.patch(
+                    "scripts.prepare_hidden_states.torch.save",
+                    side_effect=interrupted_save,
+                ),
+                self.assertRaisesRegex(OSError, "disk write interrupted"),
+            ):
+                generator._save_tensor_sync(record, str(output_file))
+
+            self.assertEqual(output_file.read_bytes(), b"previous-complete-file")
+            self.assertEqual([], list(Path(temporary_directory).glob("*.tmp")))
+
 
 class PrepareHiddenStatesVocabMappingTest(unittest.TestCase):
     def test_resolves_draft_vocab_size_from_local_json_file(self):

@@ -192,12 +192,15 @@ def print_on_rank0(message):
         logger.info(message)
 
 
-def safe_conversations_generator(file_path, file_identity=None):
+def safe_conversations_generator(file_path, file_identity=None, is_preformatted=False):
     """
-    Generator that:
-    1. Extracts the 'conversations' (or OpenAI-style 'messages') field.
-    2. Preserves all original fields within each message.
-    3. [Key step] Converts all list/dict-type field values to strings to resolve mixed-type conflicts (e.g., for Arrow compatibility).
+    Load JSONL rows for offline feature preparation.
+
+    Preformatted rows preserve their top-level ``text`` string. Conversation
+    rows:
+    1. Extract the 'conversations' (or OpenAI-style 'messages') field.
+    2. Preserve all original fields within each message.
+    3. [Key step] Convert all list/dict-type field values to strings to resolve mixed-type conflicts (e.g., for Arrow compatibility).
 
     ``file_identity`` is never read here. ``Dataset.from_generator`` keys its
     Arrow cache on the generator kwargs, so callers pass the file's size and
@@ -210,6 +213,18 @@ def safe_conversations_generator(file_path, file_identity=None):
                 continue
             try:
                 row = json.loads(line)
+
+                if is_preformatted:
+                    text = row.get("text")
+                    if not isinstance(text, str) or not text:
+                        logger.warning(
+                            f"Line {i + 1}: 'text' must be a non-empty string "
+                            "when is_preformatted=True. Please check!"
+                        )
+                        continue
+                    yield {"text": text}
+                    continue
+
                 # Agent trajectories use the OpenAI "messages" key instead.
                 raw_convs = (
                     row["conversations"]

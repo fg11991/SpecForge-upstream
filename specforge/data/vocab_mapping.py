@@ -33,6 +33,7 @@ def count_effective_feature_tokens(
     *,
     max_length: Optional[int] = None,
     target_vocab_size: Optional[int] = None,
+    max_corrupt_samples: int = 0,
     _read_features: Optional[Callable[[str, tuple], Dict[str, Any]]] = None,
 ) -> Counter:
     """Count loss-bearing tokens directly from prepared offline features.
@@ -46,13 +47,18 @@ def count_effective_feature_tokens(
     every sample -- for ``.ckpt.gz`` features that is the difference between
     decompressing the whole corpus and decompressing a few kilobytes per file.
     """
-    from specforge.runtime.data_plane.feature_store import read_feature_keys_streaming
+    from specforge.runtime.data_plane.feature_store import (
+        is_corrupt_feature_file_error,
+        read_feature_keys_streaming,
+    )
     from specforge.runtime.data_plane.offline_reader import list_feature_files
 
     read_features = _read_features or read_feature_keys_streaming
     paths = list_feature_files(hidden_states_path)
     if not paths:
         raise ValueError(f"no offline feature files found under {hidden_states_path!r}")
+    if max_corrupt_samples < 0:
+        raise ValueError("max_corrupt_samples must be >= 0")
 
     progress_interval = 0
     if len(paths) >= _PROGRESS_MIN_FILES:
@@ -65,14 +71,33 @@ def count_effective_feature_tokens(
         )
 
     counts: Counter = Counter()
-    for scanned, path in enumerate(paths, start=1):
-        try:
-            raw = read_features(path, _REQUIRED_FEATURES)
-        except KeyError as exc:
-            raise KeyError(
-                f"{path} cannot derive an EAGLE vocab mapping; missing "
-                f"{list(exc.args[:1])}"
+    corrupt_paths = []
+
+    def skip_corrupt(path: str, exc: BaseException) -> bool:
+        if max_corrupt_samples == 0 or not is_corrupt_feature_file_error(exc):
+            return False
+        corrupt_paths.append(path)
+        if len(corrupt_paths) > max_corrupt_samples:
+            raise RuntimeError(
+                "corrupt offline feature tolerance exceeded while counting "
+                f"vocabulary tokens: found {len(corrupt_paths)}, allowed "
+                f"{max_corrupt_samples}; corrupt files={corrupt_paths}"
             ) from exc
+        logger.warning(
+            "Skipping corrupt offline feature while counting vocabulary "
+            "tokens (%d/%d allowed): %s (%s: %s)",
+            len(corrupt_paths),
+            max_corrupt_samples,
+            path,
+            type(exc).__name__,
+            exc,
+        )
+        return True
+
+    # The streaming reader stops once both keys are read, so damage past them
+    # (a truncated hidden-state tail) is not seen here; training's own corrupt
+    # tolerance still catches it when the sample is loaded in full.
+    for scanned, path in enumerate(paths, start=1):
         if progress_interval and (
             scanned % progress_interval == 0 or scanned == len(paths)
         ):
@@ -81,6 +106,21 @@ def count_effective_feature_tokens(
                 scanned,
                 len(paths),
             )
+        try:
+            raw = read_features(path, _REQUIRED_FEATURES)
+        except KeyError as missing:
+            exc = KeyError(
+                f"{path} cannot derive an EAGLE vocab mapping; missing key(s) "
+                f"{list(missing.args[:1])}"
+            )
+            exc.__cause__ = missing
+            if skip_corrupt(path, exc):
+                continue
+            raise exc
+        except Exception as exc:
+            if not skip_corrupt(path, exc):
+                raise
+            continue
         input_ids = raw["input_ids"].reshape(-1)
         loss_mask = raw["loss_mask"].reshape(-1)
         if input_ids.numel() != loss_mask.numel():

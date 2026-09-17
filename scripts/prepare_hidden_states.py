@@ -56,7 +56,7 @@ torchrun --nproc_per_node=2 \
     --num-samples 10000 \
     --strategy dspark \
     --draft-model-config configs/qwen3-8b-dspark.json \
-    --is-performatted
+    --is-preformatted
 """
 
 import argparse
@@ -224,6 +224,15 @@ def parse_args():
         ),
     )
     data_group.add_argument("--build-dataset-num-proc", type=int, default=8)
+    data_group.add_argument(
+        "--skip-vocab-mapping",
+        "--no-vocab-mapping",
+        action="store_true",
+        help=(
+            "Skip loss-token counting and vocab_mapping.pt generation. Hidden "
+            "states are still prepared normally."
+        ),
+    )
     data_group.add_argument(
         "--minimum-valid-tokens",
         type=int,
@@ -425,6 +434,7 @@ def load_source_dataset(args: argparse.Namespace, path: str) -> Dataset:
         gen_kwargs={
             "file_path": path,
             "file_identity": f"{stat.st_size}-{stat.st_mtime_ns}",
+            "is_preformatted": bool(args.is_preformatted),
         },
         cache_dir=os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -446,7 +456,9 @@ def build_processed_dataset(
     """Tokenize one complete, un-sharded source once on rank 0."""
 
     with rank_0_priority():
-        print_with_rank(f"Main process is building the dataset cache for {source.path}...")
+        print_with_rank(
+            f"Main process is building the dataset cache for {source.path}..."
+        )
         return build_eagle3_dataset(
             dataset=dataset,
             tokenizer=tokenizer,
@@ -1043,13 +1055,21 @@ class HiddenStatesGenerator:
                 )
                 return
 
-        if self.compress:
-            with gzip.open(
-                output_file, "wb", compresslevel=self.compression_level
-            ) as f:
-                torch.save(persisted, f)
-        else:
-            torch.save(persisted, output_file)
+        temporary = f"{output_file}.{uuid.uuid4().hex}.tmp"
+        try:
+            if self.compress:
+                with gzip.open(
+                    temporary, "wb", compresslevel=self.compression_level
+                ) as f:
+                    torch.save(persisted, f)
+            else:
+                torch.save(persisted, temporary)
+            # Publish only a fully closed stream. Interrupted jobs may leave a
+            # .tmp file, but the training reader never lists that suffix.
+            os.replace(temporary, output_file)
+        finally:
+            if os.path.exists(temporary):
+                os.remove(temporary)
 
     def _save_tensor_async(
         self,
@@ -1134,13 +1154,21 @@ class HiddenStatesGenerator:
             return [False] * len(global_indices)
 
         def check_single_file(idx):
-            if os.path.exists(self._get_file_path(output_path, idx)):
+            def is_nonempty_file(path):
+                try:
+                    return os.path.isfile(path) and os.path.getsize(path) > 0
+                except OSError:
+                    return False
+
+            if is_nonempty_file(self._get_file_path(output_path, idx)):
                 return True
             uncompressed_ckpt = self._get_file_path(output_path, idx, extension=".ckpt")
             compressed_ckpt = self._get_file_path(
                 output_path, idx, extension=".ckpt.gz"
             )
-            return os.path.exists(uncompressed_ckpt) or os.path.exists(compressed_ckpt)
+            return is_nonempty_file(uncompressed_ckpt) or is_nonempty_file(
+                compressed_ckpt
+            )
 
         # Parallel file existence check
         with ThreadPoolExecutor(max_workers=self.num_io_threads) as executor:
@@ -1464,15 +1492,19 @@ def main():
         print_dataset_mix(manifest)
     _publish_dataset_manifest(args.output_path, manifest)
 
-    vocab_mapping_path = _prepare_shared_vocab_mapping(
-        eagle3_dataset,
-        output_path=args.output_path,
-        existing_mapping_path=args.vocab_mapping_path,
-        target_vocab_size=target_vocab_size,
-        draft_vocab_size=draft_vocab_size,
-    )
-    if dist.get_rank() == 0:
-        print(f"Vocabulary mapping ready at {vocab_mapping_path}")
+    if args.skip_vocab_mapping:
+        if dist.get_rank() == 0:
+            print("Skipping vocabulary mapping generation.")
+    else:
+        vocab_mapping_path = _prepare_shared_vocab_mapping(
+            eagle3_dataset,
+            output_path=args.output_path,
+            existing_mapping_path=args.vocab_mapping_path,
+            target_vocab_size=target_vocab_size,
+            draft_vocab_size=draft_vocab_size,
+        )
+        if dist.get_rank() == 0:
+            print(f"Vocabulary mapping ready at {vocab_mapping_path}")
 
     # Create DP-sharded dataloader
     data_loader = prepare_dp_dataloaders(

@@ -31,7 +31,11 @@ from specforge.inference.adapters.server_capture import (
     ServerCaptureSchema,
     SGLangServerCaptureAdapter,
 )
-from specforge.launch import _epoch_online_prompts, build_disagg_online_producer
+from specforge.launch import (
+    _NEGATIVE_DELTA_STREAK_LIMIT,
+    _epoch_online_prompts,
+    build_disagg_online_producer,
+)
 from specforge.runtime.data_plane.mooncake_store import MooncakeFeatureStore
 from specforge.runtime.data_plane.streaming_ref_channel import StreamingRefChannel
 from tests.test_runtime.test_server_capture import (
@@ -101,6 +105,32 @@ def _published_refs(path):
 
 def _published_sample_ids(path):
     return [r.sample_id for r in _published_refs(path)]
+
+
+class _BackwardsConsumedChannel(StreamingRefChannel):
+    """Reproduce a cross-node read of the consumer's counter file.
+
+    ``consumed_remote()`` swallows FileNotFoundError/ValueError and returns 0, so
+    a reader on another node that catches the counter mid-republish observes the
+    consumer as having un-consumed everything. The first read seeds the
+    producer's ``accounted_consumed``; the next ``drop_n`` reads return 0.
+    """
+
+    def __init__(self, path, *, seed, drop_n):
+        super().__init__(path)
+        self._seed = seed
+        self._drop_n = drop_n
+        self._reads = 0
+        self.drops = 0
+
+    def consumed_remote(self) -> int:
+        self._reads += 1
+        if self._reads == 1:
+            return self._seed
+        if self.drops < self._drop_n:
+            self.drops += 1
+            return 0
+        return max(self._seed, super().consumed_remote())
 
 
 class _FailingPublishChannel(StreamingRefChannel):
@@ -755,6 +785,40 @@ class TestMultiServerProducer(unittest.TestCase):
                 channel,
                 producer_concurrency=0,
             )
+
+    def test_transient_backwards_consumed_counter_is_tolerated(self):
+        backend = _FakeMooncakeStore()
+        store = MooncakeFeatureStore(store=backend, store_id="run0")
+        stub = _StubCaptureServer(backend)
+        channel = _BackwardsConsumedChannel(
+            os.path.join(self._workdir(), "refs.jsonl"), seed=5, drop_n=3
+        )
+        _workers, drive = _build([_adapter(store, stub)], _prompts(3), store, channel)
+
+        produced = drive()
+
+        self.assertEqual(produced, 3)
+        self.assertEqual(channel.drops, 3, "test did not exercise the backwards read")
+        self.assertTrue(channel.is_closed())
+        self.assertEqual(len(_published_sample_ids(channel.path)), 3)
+
+    def test_persistently_backwards_consumed_counter_still_fails(self):
+        backend = _FakeMooncakeStore()
+        store = MooncakeFeatureStore(store=backend, store_id="run0")
+        stub = _StubCaptureServer(backend)
+        channel = _BackwardsConsumedChannel(
+            os.path.join(self._workdir(), "refs.jsonl"), seed=5, drop_n=1000
+        )
+        _workers, drive = _build([_adapter(store, stub)], _prompts(3), store, channel)
+
+        # The production limit needs ~20s of uninterrupted failures to trip; a
+        # 3-prompt run polls far fewer times than that, so shrink the bound
+        # rather than stretching the run.
+        with patch("specforge.launch._NEGATIVE_DELTA_STREAK_LIMIT", 2):
+            with self.assertRaisesRegex(RuntimeError, "persistently inconsistent"):
+                drive()
+
+        self.assertGreater(channel.drops, 2)
 
 
 if __name__ == "__main__":

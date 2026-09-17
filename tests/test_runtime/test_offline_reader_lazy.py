@@ -53,6 +53,11 @@ def _features(**kwargs):
     return _write_features(directory, **kwargs)
 
 
+def _truncate(path: str, bytes_to_remove: int = 8) -> None:
+    with open(path, "r+b") as stream:
+        stream.truncate(max(0, os.path.getsize(path) - bytes_to_remove))
+
+
 def _reader(path: str, **kwargs) -> OfflineManifestReader:
     return OfflineManifestReader(
         path,
@@ -173,6 +178,61 @@ class TestEagerValidationIsOptIn(unittest.TestCase):
                 refs = _reader(directory).read()
 
         self.assertEqual([ref.feature_specs for ref in refs], [{}] * 3)
+
+
+class TestCorruptOfflineTolerance(unittest.TestCase):
+    @staticmethod
+    def _loader(directory: str, *, tolerance: int, num_workers: int = 0):
+        return FeatureDataLoader(
+            LocalFeatureStore("corrupt-tolerance"),
+            refs=_reader(directory).read(),
+            batch_size=1,
+            collate_fn=lambda samples: {
+                "input_ids": torch.stack([s["input_ids"] for s in samples])
+            },
+            strategy="dflash",
+            num_workers=num_workers,
+            max_corrupt_offline_samples=tolerance,
+        )
+
+    def test_truncated_gzip_is_replaced_without_shortening_the_epoch(self):
+        directory = _features(compress=True, n=3)
+        _truncate(os.path.join(directory, "data_1.ckpt.gz"))
+
+        loader = self._loader(directory, tolerance=1, num_workers=2)
+        batches = list(loader)
+
+        self.assertEqual(len(batches), 3)
+        first_tokens = [int(batch.tensors["input_ids"][0, 0]) for batch in batches]
+        self.assertEqual(first_tokens, [0, 0, 2])
+        self.assertEqual(len(loader._corrupt_refs), 1)
+
+    def test_default_remains_fail_fast(self):
+        directory = _features(compress=True, n=2)
+        _truncate(os.path.join(directory, "data_0.ckpt.gz"))
+
+        with self.assertRaises(EOFError):
+            list(self._loader(directory, tolerance=0))
+
+    def test_exceeding_tolerance_lists_corrupt_files(self):
+        directory = _features(compress=True, n=3)
+        _truncate(os.path.join(directory, "data_0.ckpt.gz"))
+        _truncate(os.path.join(directory, "data_1.ckpt.gz"))
+
+        with self.assertRaisesRegex(
+            RuntimeError, "corrupt offline feature tolerance exceeded"
+        ):
+            list(self._loader(directory, tolerance=1))
+
+    def test_transform_errors_are_never_treated_as_corrupt_data(self):
+        directory = _features(compress=True, n=2)
+        loader = self._loader(directory, tolerance=10)
+        loader.per_sample_transform = lambda _sample: (_ for _ in ()).throw(
+            ValueError("programmer bug")
+        )
+
+        with self.assertRaisesRegex(ValueError, "programmer bug"):
+            list(loader)
 
 
 if __name__ == "__main__":

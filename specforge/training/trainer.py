@@ -115,6 +115,7 @@ class Trainer:
         sp_ulysses_size: int = 1,
         sp_ring_size: int = 1,
         dataloader_num_workers: int = 0,
+        max_corrupt_offline_samples: int = 0,
         profiling_options=None,
         fit_context=None,
         on_fit_success: Optional[Callable[[int], None]] = None,
@@ -157,6 +158,7 @@ class Trainer:
             strategy=algorithm_name,
             ack=not defer_queue_ack,
             num_workers=dataloader_num_workers,
+            max_corrupt_offline_samples=max_corrupt_offline_samples,
         )
         if refs_for_epoch is not None:
             expected_refs = len(ref_source["refs"])

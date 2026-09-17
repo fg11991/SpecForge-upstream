@@ -89,6 +89,21 @@ def _write(payload: dict, suffix: str) -> str:
 
 
 class ConfigSchemaTest(unittest.TestCase):
+    def test_corrupt_offline_sample_tolerance_is_bounded_and_opt_in(self):
+        default = Config.model_validate(copy.deepcopy(MINIMAL))
+        self.assertEqual(default.data.max_corrupt_offline_samples, 0)
+
+        payload = copy.deepcopy(MINIMAL)
+        payload["data"]["max_corrupt_offline_samples"] = 4
+        self.assertEqual(
+            Config.model_validate(payload).data.max_corrupt_offline_samples,
+            4,
+        )
+
+        payload["data"]["max_corrupt_offline_samples"] = -1
+        with self.assertRaises(ValidationError):
+            Config.model_validate(payload)
+
     def test_liger_kernel_flag_is_typed_and_defaults_off(self):
         default = Config.model_validate(copy.deepcopy(MINIMAL))
         self.assertFalse(default.model.use_liger_kernel)

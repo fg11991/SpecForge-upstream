@@ -537,6 +537,7 @@ def _ensure_offline_vocab_mapping(
         cfg.data.hidden_states_path,
         max_length=cfg.data.max_length,
         target_vocab_size=bundle.target_vocab_size,
+        max_corrupt_samples=cfg.data.max_corrupt_offline_samples,
     )
     _install_dataset_vocab_mapping(
         cfg,
@@ -680,6 +681,7 @@ def build_training_run(
             use_usp_preprocess=(t.attention_backend == "usp"),
             seed=t.seed,
             resume_from=t.resume_from,
+            max_corrupt_offline_samples=cfg.data.max_corrupt_offline_samples,
             **_common_launch_kwargs(
                 cfg,
                 bundle,

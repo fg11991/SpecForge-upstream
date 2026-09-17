@@ -32,6 +32,12 @@ from specforge.runtime.data_plane import (
 
 logger = logging.getLogger(__name__)
 
+#: Consecutive backwards reads of the consumer's counter file tolerated before
+#: the producer treats the channel as genuinely inconsistent. A transient read
+#: over a shared mount resolves on the next poll (~0.2s apart), so this bounds
+#: the tolerated window to roughly 20 seconds of uninterrupted failures.
+_NEGATIVE_DELTA_STREAK_LIMIT = 100
+
 # ---------------------------------------------------------------------------
 # Shared assemblers — strategy- and topology-agnostic.
 # ---------------------------------------------------------------------------
@@ -73,6 +79,7 @@ def _assemble_trainer(
     sp_ulysses_size: int = 1,
     sp_ring_size: int = 1,
     dataloader_num_workers: int = 0,
+    max_corrupt_offline_samples: int = 0,
     profiling_options=None,
     fit_context=None,
     on_fit_success: Optional[Callable[[int], None]] = None,
@@ -149,6 +156,7 @@ def _assemble_trainer(
         sp_ulysses_size=sp_ulysses_size,
         sp_ring_size=sp_ring_size,
         dataloader_num_workers=dataloader_num_workers,
+        max_corrupt_offline_samples=max_corrupt_offline_samples,
         profiling_options=profiling_options,
         fit_context=fit_context,
         on_fit_success=on_fit_success,
@@ -256,6 +264,7 @@ def _make_offline_eval_data_factory(
     ttt_length: int,
     use_usp_preprocess: bool,
     dataloader_num_workers: int,
+    max_corrupt_offline_samples: int = 0,
 ):
     """Build a fresh re-iterable eval loader over the offline feature path."""
     provider = algorithm.providers.offline_for(modality)
@@ -288,6 +297,7 @@ def _make_offline_eval_data_factory(
             drop_last=False,
             strategy=algorithm.name,
             num_workers=dataloader_num_workers,
+            max_corrupt_offline_samples=max_corrupt_offline_samples,
         )
 
     return build_loader
@@ -576,6 +586,7 @@ def build_offline_runtime(
     save_optimizer_state: bool = True,
     strategy_kwargs: Optional[Mapping[str, Any]] = None,
     dataloader_num_workers: int = 0,
+    max_corrupt_offline_samples: int = 0,
     profiling_options=None,
 ):
     """Assemble the colocated offline dataflow (``LocalFeatureStore``).
@@ -627,6 +638,7 @@ def build_offline_runtime(
             ttt_length=ttt_length,
             use_usp_preprocess=use_usp_preprocess,
             dataloader_num_workers=dataloader_num_workers,
+            max_corrupt_offline_samples=max_corrupt_offline_samples,
         )
     return _assemble_trainer(
         algorithm=algorithm,
@@ -667,6 +679,7 @@ def build_offline_runtime(
         sp_ulysses_size=sp_ulysses_size,
         sp_ring_size=sp_ring_size,
         dataloader_num_workers=dataloader_num_workers,
+        max_corrupt_offline_samples=max_corrupt_offline_samples,
         profiling_options=profiling_options,
     )
 
@@ -1069,6 +1082,7 @@ def build_disagg_online_producer(
             "first_ref_logged": False,
             "accounted_consumed": channel.consumed_remote(),
             "resident_bytes": 0,
+            "negative_delta_streak": 0,
         }
         published_sizes = deque()
         last_publish_log = {"t": time.perf_counter()}
@@ -1083,7 +1097,34 @@ def build_disagg_online_producer(
         def reconcile_consumed_locked() -> int:
             consumed = channel.consumed_remote()
             delta = consumed - state["accounted_consumed"]
-            if delta < 0 or delta > len(published_sizes):
+            if delta < 0:
+                # consumed_remote() reads a counter file the consumer republishes
+                # with os.replace. That is atomic per filesystem, but the producer
+                # and the consumer ranks sit on different nodes and reach the file
+                # over a shared mount, where a reader can transiently observe the
+                # counter as missing or empty. Both cases fall into the reader's
+                # `except (FileNotFoundError, ValueError): return 0`, so a healthy
+                # run momentarily looks like the consumer un-consumed everything.
+                # Skipping this reconcile leaves accounted_consumed untouched, so
+                # the next successful read settles the whole backlog at once.
+                state["negative_delta_streak"] = state.get(
+                    "negative_delta_streak", 0
+                ) + 1
+                logger.warning(
+                    "consumed counter went backwards (delta=%d, streak=%d); skipping "
+                    "reconcile — a cross-node read of the counter file can transiently "
+                    "see it empty or missing",
+                    delta,
+                    state["negative_delta_streak"],
+                )
+                if state["negative_delta_streak"] > _NEGATIVE_DELTA_STREAK_LIMIT:
+                    raise RuntimeError(
+                        f"consumed counter persistently inconsistent: delta={delta} "
+                        f"after {state['negative_delta_streak']} consecutive negative reads"
+                    )
+                return state["resident_bytes"]
+            state["negative_delta_streak"] = 0
+            if delta > len(published_sizes):
                 raise RuntimeError(
                     "producer byte accounting does not match the channel: "
                     f"consumed advanced by {delta} with "
