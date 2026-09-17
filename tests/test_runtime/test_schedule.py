@@ -14,8 +14,8 @@ from specforge.training.disaggregated import (
 )
 from specforge.training.schedule import (
     resolve_online_total_steps,
+    resolve_fixed_max_steps,
     resolve_total_steps,
-    validate_fixed_accumulation_plan,
 )
 
 
@@ -192,7 +192,7 @@ class TestResolveTotalSteps(unittest.TestCase):
         with self.assertRaisesRegex(
             ValueError, "ends with incomplete gradient accumulation"
         ):
-            validate_fixed_accumulation_plan(
+            resolve_fixed_max_steps(
                 num_samples=14,
                 batch_size=2,
                 accumulation_steps=3,
@@ -201,12 +201,60 @@ class TestResolveTotalSteps(unittest.TestCase):
             )
 
     def test_fixed_plan_allows_a_cap_before_the_partial_tail(self):
-        validate_fixed_accumulation_plan(
-            num_samples=14,
-            batch_size=2,
-            accumulation_steps=3,
-            num_epochs=1,
-            max_steps=2,
+        self.assertEqual(
+            resolve_fixed_max_steps(
+                num_samples=14,
+                batch_size=2,
+                accumulation_steps=3,
+                num_epochs=1,
+                max_steps=2,
+            ),
+            2,
+        )
+
+    def test_fixed_plan_caps_an_unreachable_max_steps(self):
+        # 14 samples / batch 2 = 7 micro-batches -> 2 complete steps, 1 left.
+        with self.assertLogs("specforge.training.schedule", "WARNING"):
+            capped = resolve_fixed_max_steps(
+                num_samples=14,
+                batch_size=2,
+                accumulation_steps=3,
+                num_epochs=1,
+                max_steps=100,
+            )
+        self.assertEqual(capped, 2)
+        self.assertEqual(
+            resolve_total_steps(
+                total_steps=None,
+                max_steps=capped,
+                num_samples=14,
+                batch_size=2,
+                accumulation_steps=3,
+                num_epochs=1,
+            ),
+            2,
+        )
+
+    def test_fixed_plan_caps_even_without_a_partial_tail(self):
+        # 12 samples / batch 2 = 6 micro-batches -> exactly 2 steps.
+        self.assertEqual(
+            resolve_fixed_max_steps(
+                num_samples=12,
+                batch_size=2,
+                accumulation_steps=3,
+                num_epochs=1,
+                max_steps=100,
+            ),
+            2,
+        )
+        self.assertIsNone(
+            resolve_fixed_max_steps(
+                num_samples=12,
+                batch_size=2,
+                accumulation_steps=3,
+                num_epochs=1,
+                max_steps=None,
+            )
         )
 
 

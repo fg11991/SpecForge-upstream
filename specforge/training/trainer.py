@@ -186,9 +186,9 @@ class Trainer:
                 f"{inferred_dataset_size} supplied refs"
             )
         if dataset_size is not None:
-            from specforge.training.schedule import validate_fixed_accumulation_plan
+            from specforge.training.schedule import resolve_fixed_max_steps
 
-            validate_fixed_accumulation_plan(
+            max_steps = resolve_fixed_max_steps(
                 num_samples=dataset_size,
                 batch_size=batch_size,
                 accumulation_steps=accumulation_steps,

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 
 def resolve_total_steps(
@@ -76,26 +79,43 @@ def resolve_online_total_steps(
     return total_steps
 
 
-def validate_fixed_accumulation_plan(
+def resolve_fixed_max_steps(
     *,
     num_samples: int,
     batch_size: int,
     accumulation_steps: int,
     num_epochs: int,
     max_steps: Optional[int],
-) -> None:
-    """Reject a known partial accumulation before model/optimizer assembly.
+) -> Optional[int]:
+    """Return the ``max_steps`` a fixed-ref run can actually reach.
 
     Fixed-ref loaders drop an incomplete sample batch. Gradient accumulation,
-    however, spans epochs. If natural exhaustion would leave a partial
-    optimizer window, training cannot commit that work durably; detect it up
-    front unless an explicit ``max_steps`` cap stops at an earlier complete
-    boundary.
+    however, spans epochs, so the data yields only ``complete_steps`` optimizer
+    steps. A ``max_steps`` above that can never be reached: it is lowered to
+    ``complete_steps`` so training stops at the last complete optimizer window
+    and the schedule horizon matches the data. Without any cap, a partial
+    trailing window cannot be committed durably and is rejected up front.
     """
     micro_batches = (int(num_samples) // int(batch_size)) * int(num_epochs)
     complete_steps, remainder = divmod(micro_batches, int(accumulation_steps))
-    stops_before_remainder = max_steps is not None and int(max_steps) <= complete_steps
-    if remainder and not stops_before_remainder:
+    if (
+        max_steps is not None
+        and complete_steps >= 1
+        and int(max_steps) > complete_steps
+    ):
+        logger.warning(
+            "max_steps=%d exceeds the %d complete optimizer steps in %d "
+            "micro-batches across %d epoch(s) (accumulation_steps=%d); "
+            "capping max_steps to %d",
+            int(max_steps),
+            complete_steps,
+            micro_batches,
+            int(num_epochs),
+            int(accumulation_steps),
+            complete_steps,
+        )
+        return complete_steps
+    if remainder and max_steps is None:
         raise ValueError(
             "fixed training plan ends with incomplete gradient accumulation: "
             f"{micro_batches} micro-batches across {num_epochs} epoch(s) is not "
@@ -103,10 +123,11 @@ def validate_fixed_accumulation_plan(
             f"(remainder={remainder}); adjust batch/accumulation/epochs or set "
             f"max_steps <= {complete_steps}"
         )
+    return max_steps
 
 
 __all__ = [
+    "resolve_fixed_max_steps",
     "resolve_online_total_steps",
     "resolve_total_steps",
-    "validate_fixed_accumulation_plan",
 ]
