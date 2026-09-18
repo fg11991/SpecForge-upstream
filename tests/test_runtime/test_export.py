@@ -165,6 +165,87 @@ class TestLegacyVocabMappingCompatibility(unittest.TestCase):
             )
 
 
+class TestDirectHFWrite(unittest.TestCase):
+    """``write_hf_draft_dir`` stands in for ``save_pretrained`` at save time."""
+
+    def setUp(self):
+        from specforge.modeling.auto import AutoDraftModel, AutoDraftModelConfig
+        from tests.test_runtime import _fixtures as fx
+
+        self.tempdir = tempfile.TemporaryDirectory(prefix="direct_hf_")
+        self.addCleanup(self.tempdir.cleanup)
+        cfg_path = fx.write_draft_config(os.path.join(self.tempdir.name, "draft.json"))
+        self.config = AutoDraftModelConfig.from_file(cfg_path)
+        torch.manual_seed(0)
+        self.model = AutoDraftModel.from_config(self.config, torch_dtype=torch.bfloat16)
+
+    def test_reloads_bit_identical_with_save_pretrained_layout(self):
+        from specforge.export.checkpoint_io import apply_legacy_rope_scaling
+        from specforge.export.to_hf import HF_WEIGHTS_INDEX, write_hf_draft_dir
+        from specforge.modeling.auto import AutoDraftModel
+
+        state = self.model.state_dict()
+        reference = os.path.join(self.tempdir.name, "reference")
+        # what export_to_hf writes: save_pretrained, then the RoPE mirroring
+        self.model.save_pretrained(reference)
+        apply_legacy_rope_scaling(reference)
+        with open(os.path.join(reference, "config.json"), encoding="utf-8") as handle:
+            reference_config = json.load(handle)
+        # set on a warm-started DSpark drafter's config during training
+        self.config._specforge_skip_initialization = True
+        out = write_hf_draft_dir(
+            state,
+            self.config,
+            os.path.join(self.tempdir.name, "hf"),
+            max_shard_bytes=1024,
+        )
+        with open(os.path.join(out, HF_WEIGHTS_INDEX), encoding="utf-8") as handle:
+            weight_map = json.load(handle)["weight_map"]
+        with open(os.path.join(out, "config.json"), encoding="utf-8") as handle:
+            written_config = json.load(handle)
+        self.assertEqual(set(weight_map), set(state))
+        self.assertGreater(len(set(weight_map.values())), 1)
+        self.assertNotIn("_specforge_skip_initialization", written_config)
+        # the caller's config is left as it was
+        self.assertTrue(self.config._specforge_skip_initialization)
+
+        reloaded = AutoDraftModel.from_pretrained(out, torch_dtype=torch.bfloat16)
+        fresh = reloaded.state_dict()
+        for key, value in state.items():
+            self.assertTrue(torch.equal(value, fresh[key]), msg=key)
+        self.assertEqual(written_config, reference_config)
+
+    def test_aliased_tensors_are_written_separately(self):
+        from safetensors import safe_open
+
+        from specforge.export.to_hf import write_hf_draft_dir
+
+        base = torch.arange(6, dtype=torch.float32)
+        out = write_hf_draft_dir(
+            {"a": base, "b": base, "c": base[2:]},
+            self.config,
+            os.path.join(self.tempdir.name, "aliased"),
+        )
+        [shard] = [n for n in os.listdir(out) if n.endswith(".safetensors")]
+        with safe_open(os.path.join(out, shard), framework="pt") as handle:
+            self.assertTrue(torch.equal(handle.get_tensor("b"), base))
+            self.assertTrue(torch.equal(handle.get_tensor("c"), base[2:]))
+
+    def test_replaces_a_previous_export_and_leaves_no_staging(self):
+        from specforge.export.to_hf import write_hf_draft_dir
+
+        out = os.path.join(self.tempdir.name, "hf")
+        os.makedirs(out)
+        with open(os.path.join(out, "stale.safetensors"), "w") as handle:
+            handle.write("stale")
+        write_hf_draft_dir({"w": torch.ones(2)}, self.config, out)
+        self.assertNotIn("stale.safetensors", os.listdir(out))
+        self.assertEqual(
+            [n for n in os.listdir(self.tempdir.name) if n.startswith(".hf-export-")],
+            [],
+        )
+
+
 @unittest.skipUnless(CUDA, "export round-trip requires CUDA")
 class TestExporters(unittest.TestCase):
     @classmethod

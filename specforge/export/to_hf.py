@@ -17,10 +17,13 @@ own an embedding at all.
 from __future__ import annotations
 
 import argparse
+import copy
 import glob
 import json
 import os
-from typing import Optional
+import shutil
+import tempfile
+from typing import Dict, List, Optional
 
 import torch
 from huggingface_hub import snapshot_download
@@ -116,6 +119,105 @@ def export_to_hf(
     model.save_pretrained(output_dir, state_dict=full_state)
     apply_legacy_rope_scaling(output_dir)
     return output_dir
+
+
+HF_WEIGHTS_INDEX = "model.safetensors.index.json"
+
+
+def write_hf_draft_dir(
+    draft_state: Dict[str, torch.Tensor],
+    config,
+    output_dir: str,
+    *,
+    max_shard_bytes: int = 5 << 30,
+) -> str:
+    """Write a draft state dict and its config as an HF directory, directly.
+
+    The same layout ``save_pretrained`` produces, without building a model to
+    carry the weights: on a ~20B-parameter drafter the constructor's two random
+    initializations and the ``load_state_dict`` copy are most of an export, and
+    every one of those values is overwritten anyway. Keys and dtypes are the
+    checkpoint's own, so the caller must hand over a complete draft state (one
+    that ``materialize_draft`` would accept without tolerated gaps).
+
+    Written into a sibling temporary directory and renamed into place, so a
+    reader never sees a half-written export.
+    """
+    from safetensors.torch import save_file
+
+    parent = os.path.dirname(os.path.abspath(output_dir))
+    os.makedirs(parent, exist_ok=True)
+    staging = tempfile.mkdtemp(prefix=".hf-export-", dir=parent)
+    try:
+        names = sorted(draft_state)
+        shards: List[List[str]] = []
+        current: List[str] = []
+        current_bytes = 0
+        for name in names:
+            tensor = draft_state[name]
+            nbytes = tensor.numel() * tensor.element_size()
+            if current and current_bytes + nbytes > max_shard_bytes:
+                shards.append(current)
+                current, current_bytes = [], 0
+            current.append(name)
+            current_bytes += nbytes
+        if current:
+            shards.append(current)
+
+        weight_map: Dict[str, str] = {}
+        total_size = 0
+        seen_storages = set()
+        for index, shard in enumerate(shards):
+            filename = f"model-{index + 1:05d}-of-{len(shards):05d}.safetensors"
+            payload = {}
+            for name in shard:
+                tensor = draft_state[name].detach()
+                if tensor.device.type != "cpu":
+                    tensor = tensor.cpu()
+                # safetensors refuses tensors that share memory; a checkpoint
+                # may alias (tied weights, views), so give repeats their own.
+                storage = tensor.untyped_storage().data_ptr()
+                if storage in seen_storages:
+                    tensor = tensor.clone()
+                else:
+                    seen_storages.add(storage)
+                payload[name] = tensor.contiguous()
+                weight_map[name] = filename
+                total_size += tensor.numel() * tensor.element_size()
+            save_file(
+                payload, os.path.join(staging, filename), metadata={"format": "pt"}
+            )
+            del payload
+        with open(os.path.join(staging, HF_WEIGHTS_INDEX), "w", encoding="utf-8") as h:
+            json.dump(
+                {"metadata": {"total_size": total_size}, "weight_map": weight_map},
+                h,
+                indent=2,
+                sort_keys=True,
+            )
+            h.write("\n")
+
+        config = copy.deepcopy(config)
+        # Training-only construction switches must not reach a served config.
+        for key in [k for k in vars(config) if k.startswith("_specforge")]:
+            delattr(config, key)
+        config.save_pretrained(staging)
+        apply_legacy_rope_scaling(staging)
+
+        if os.path.isdir(output_dir):
+            shutil.rmtree(output_dir)
+        os.rename(staging, output_dir)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return output_dir
+
+
+def export_checkpoint_dir_to_hf(checkpoint_dir: str, config, output_dir: str) -> str:
+    """Export a just-saved checkpoint directory, consolidating EP expert shards."""
+
+    state = resolve_training_state(checkpoint_dir)
+    return write_hf_draft_dir(state["draft_state_dict"], config, output_dir)
 
 
 def main(argv=None) -> int:

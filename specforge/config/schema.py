@@ -619,6 +619,12 @@ class TrainingConfig(StrictConfigModel):
     #: the checkpoint still exports and warm-starts through
     #: ``model.draft_checkpoint_path``, but ``resume_from`` refuses it.
     save_optimizer_state: bool = True
+    #: After each checkpoint, rank0 also writes the draft as an HF directory at
+    #: ``<checkpoint>/hf`` (what ``specforge export --to hf`` produces, minus
+    #: building a model to load it into). ``None`` follows
+    #: ``not save_optimizer_state``: a weights-only checkpoint is one meant to
+    #: be served, so it is exported as it is saved.
+    export_hf_on_save: Optional[bool] = None
     #: Offline EAGLE3 teacher projection without materializing full-vocab fp32
     #: logits. Exact, but trades additional head passes for lower peak memory.
     compact_teacher: bool = False
@@ -633,6 +639,12 @@ class TrainingConfig(StrictConfigModel):
     #: Deterministic online prompt ordering. ``None`` preserves the historical
     #: behavior of using the run RNG seed for both model and prompt sampling.
     prompt_seed: Optional[int] = None
+
+    @property
+    def resolved_export_hf_on_save(self) -> bool:
+        if self.export_hf_on_save is None:
+            return not self.save_optimizer_state
+        return self.export_hf_on_save
 
     @model_validator(mode="after")
     def _validate_training_shape(self):

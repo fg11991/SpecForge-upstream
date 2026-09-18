@@ -543,6 +543,7 @@ class TrainerController:
         checkpoint_manager: Optional[Any] = None,
         checkpoint_extra: Optional[Dict[str, Any]] = None,
         save_optimizer_state: bool = True,
+        export_hf_on_save: bool = False,
         profiling_options=None,
     ) -> None:
         if (start_batch == 0) != (start_samples == 0):
@@ -556,6 +557,7 @@ class TrainerController:
         self.output_dir = output_dir
         self.save_interval = save_interval
         self.save_optimizer_state = save_optimizer_state
+        self.export_hf_on_save = export_hf_on_save
         self.eval_interval = eval_interval
         self.eval_data_factory = eval_data_factory
         self.log_interval = log_interval
@@ -879,6 +881,46 @@ class TrainerController:
             self._checkpoint_mgr = CheckpointManager(self.output_dir, self.run_id)
         return self._checkpoint_mgr
 
+    def _draft_config(self):
+        """The live draft model's config, for the export's config.json."""
+        root = self.core.strategy.trainable_module()
+        for name, module in root.named_modules():
+            if name.rsplit(".", 1)[-1] == "draft_model" and hasattr(module, "config"):
+                return module.config
+        raise RuntimeError(
+            f"{type(root).__name__} has no draft_model submodule to export"
+        )
+
+    def _export_hf(self, mgr, ckpt_dir: str) -> None:
+        """Write ``<ckpt_dir>/hf`` on rank0 while the other ranks wait.
+
+        Reads the checkpoint that was just written (EP expert shards are only
+        complete on disk) and writes it straight out as safetensors: no model is
+        built, so none of the offline exporter's CPU initialization happens.
+        A failure is logged, not raised: the checkpoint itself is complete and
+        ``specforge export --to hf`` can still produce the directory from it.
+        """
+        if mgr.is_rank0():
+            from specforge.export.to_hf import export_checkpoint_dir_to_hf
+
+            output_dir = os.path.join(ckpt_dir, "hf")
+            started = time.monotonic()
+            try:
+                export_checkpoint_dir_to_hf(ckpt_dir, self._draft_config(), output_dir)
+            except Exception:
+                logger.exception(
+                    "HF export of %s failed; the checkpoint is intact, run "
+                    "`specforge export --to hf` on it instead",
+                    ckpt_dir,
+                )
+            else:
+                logger.info(
+                    "exported HF draft to %s in %.1fs",
+                    output_dir,
+                    time.monotonic() - started,
+                )
+        mgr._barrier()
+
     def save_checkpoint(self, step: int) -> Checkpoint:
         # Every rank participates: FSDP model gathering is collective and every
         # rank persists its RNG. Sharded optimizer state stays rank-local; the
@@ -951,6 +993,8 @@ class TrainerController:
             },
         )
         self.last_checkpoint_step = step
+        if self.export_hf_on_save:
+            self._export_hf(mgr, ckpt_dir)
         return Checkpoint(
             checkpoint_uri=f"file://{os.path.abspath(ckpt_dir)}",
             global_step=step,

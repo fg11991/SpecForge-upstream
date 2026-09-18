@@ -453,6 +453,21 @@ bf16 expert weights. Such a checkpoint still exports, and still warm-starts a
 new run through `model.draft_checkpoint_path`, but `training.resume_from`
 rejects it rather than restarting AdamW and the warmup at a restored step.
 
+Such a checkpoint is also exported as it is saved: `training.export_hf_on_save`
+defaults to `not save_optimizer_state`, and when on, rank0 writes
+`<run_id>-step<N>/hf` — the directory `specforge export --to hf` would produce —
+straight from the consolidated weights, without building a model on the host.
+Training pauses at a barrier until it is written. Rotation removes it together
+with its checkpoint. Set it explicitly to export (or not) regardless of the
+optimizer switch.
+
+That directory is the BF16 HF form, which reloads through
+`AutoDraftModel.from_pretrained` but is not a servable draft directory: its
+`model_type` is the draft architecture's, which vLLM does not recognise. A
+DeepSeek-V4 DSpark draft still goes through
+`scripts/export_dspark_ascend_w8a8.py` before serving — that step writes the
+official `config.json` and the ModelSlim W8A8 weights vLLM-Ascend needs.
+
 `training.dspark_finetune_scope` decides which DeepSeek-V4 DSpark parameters train.
 - `freeze_routed_experts` freezes the 256 routed experts of every stage, which
   hold 19.3B of the 19.8B trainable parameters. Attention, shared experts,

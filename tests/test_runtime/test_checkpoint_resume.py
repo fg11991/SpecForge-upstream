@@ -8,6 +8,7 @@ continuity after resume (weights/optimizer/scheduler/RNG/data position).
 """
 
 import contextlib
+import json
 import os
 import tempfile
 import unittest
@@ -172,6 +173,7 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
         max_grad_norm=1.0,
         total_steps=100,
         save_optimizer_state=True,
+        export_hf_on_save=None,
     ):
         from specforge.optimizer import BF16Optimizer
         from specforge.runtime.control_plane import DataFlowController
@@ -217,6 +219,12 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
                 checkpoint_extra=checkpoint_extra,
                 strategy_kwargs=strategy_kwargs,
                 save_optimizer_state=save_optimizer_state,
+                # the schema's default: a weights-only checkpoint is exported
+                export_hf_on_save=(
+                    not save_optimizer_state
+                    if export_hf_on_save is None
+                    else export_hf_on_save
+                ),
             )
         return trainer, model, seen
 
@@ -300,6 +308,9 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
         trainer, model, _ = self._make_trainer(
             out, feat_dir=feat_dir, max_steps=2, save_optimizer_state=False
         )
+        from transformers import PretrainedConfig
+
+        model.draft_model.config = PretrainedConfig(architectures=["Fake"])
 
         def refuse():
             raise AssertionError("optimizer state must not be built when skipped")
@@ -327,6 +338,20 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
             torch.equal(exported["draft_state_dict"]["w"], model.draft_model.w.detach())
         )
 
+        # ... and was written out as an HF directory as it was saved
+        from safetensors.torch import load_file
+
+        hf_dir = os.path.join(checkpoint_dir, "hf")
+        [shard] = [n for n in os.listdir(hf_dir) if n.endswith(".safetensors")]
+        self.assertTrue(
+            torch.equal(
+                load_file(os.path.join(hf_dir, shard))["w"],
+                model.draft_model.w.detach(),
+            )
+        )
+        with open(os.path.join(hf_dir, "config.json"), encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["architectures"], ["Fake"])
+
         with self.assertRaisesRegex(ValueError, "save_optimizer_state=false"):
             self._make_trainer(
                 out,
@@ -351,6 +376,8 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
         )
         self.assertIs(shared["optimizer_state_saved"], True)
         self.assertIsNotNone(rank["optimizer"])
+        # a resumable checkpoint is not exported unless asked
+        self.assertFalse(os.path.exists(os.path.join(checkpoint_dir, "hf")))
 
     def test_resume_validation_fails_fast(self):
         workdir = tempfile.mkdtemp(prefix="trainer_resume_bad_")

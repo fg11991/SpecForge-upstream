@@ -595,6 +595,7 @@ def _common_launch_kwargs(
         eval_interval=t.eval_interval,
         max_checkpoints=t.max_checkpoints,
         save_optimizer_state=t.save_optimizer_state,
+        export_hf_on_save=t.resolved_export_hf_on_save,
         logger=logger,
         log_interval=t.log_interval,
         strategy_kwargs=bundle.strategy_kwargs,

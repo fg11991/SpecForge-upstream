@@ -245,6 +245,7 @@ Common fields:
 | `training.log_interval` | `50` | Positive optimizer-step logging interval. |
 | `training.max_checkpoints` | `0` | Keep the newest N checkpoints; 0 keeps all. |
 | `training.save_optimizer_state` | `true` | Write optimizer state (fp32 masters, Adam moments, scheduler) into checkpoints. `false` keeps draft weights, counters and RNG: the checkpoint exports and warm-starts through `model.draft_checkpoint_path`, but `training.resume_from` refuses it. |
+| `training.export_hf_on_save` | `null` | After each checkpoint, rank0 writes the draft as an HF directory at `<checkpoint>/hf` while the other ranks wait. `null` follows `not save_optimizer_state`. |
 | `training.resume_from` | `null` | Full-run checkpoint/run root: draft, optimizer/scheduler, counters, data position, and RNG. Mutually exclusive with `model.draft_checkpoint_path`. |
 | `training.compact_teacher` | `false` | Exact lower-peak-memory teacher projection for offline text EAGLE3. |
 | `training.compact_teacher_chunk_size` | `null` | Positive vocabulary chunk size; requires `compact_teacher: true`. |
