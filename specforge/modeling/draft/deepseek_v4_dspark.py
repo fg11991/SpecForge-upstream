@@ -1191,8 +1191,18 @@ class DeepseekV4DSparkDraftModel(DraftVocabMappingMixin, PreTrainedModel):
         self.block_size = config.dspark_block_size
         self.mask_token_id = config.dspark_noise_token_id
         self.sliding_window = None
-        self.include_anchor_context = True
-        self.draft_position_offset = 1
+        # Serving (vLLM and vLLM-Ascend, sample_from_anchor) fills the query
+        # block with the bonus token at position p+1 and the target states of
+        # positions <= p. In training terms the anchor token x_a sits at its
+        # own position a and the block reads the window of target states
+        # strictly BEFORE it. The anchor's own state h_a does not exist at
+        # serving time -- the target has not run on the bonus token yet -- and
+        # it is exactly the state the target predicts x_{a+1} from, so letting
+        # the block read it hands the first draft position its label. A
+        # fine-tune trained that way learns to lean on h_a and loses ~20
+        # points of serving acceptance while its training accuracy climbs.
+        self.include_anchor_context = False
+        self.draft_position_offset = 0
         self.fixed_context_window = int(config.sliding_window)
         self.target_layer_ids = list(config.dspark_target_layer_ids)
         self.mtp = nn.ModuleList(
@@ -1338,8 +1348,10 @@ class DeepseekV4DSparkDraftModel(DraftVocabMappingMixin, PreTrainedModel):
         )
         anchors = draft_positions[..., 0] - self.draft_position_offset
         window = min(self.fixed_context_window, context_length)
+        # [anchor - window, anchor): the anchor's own row is never read (see
+        # include_anchor_context in __init__).
         offsets = torch.arange(
-            1 - window, 1, device=main_x.device, dtype=anchors.dtype
+            -window, 0, device=main_x.device, dtype=anchors.dtype
         )
         raw_context_indices = anchors.unsqueeze(-1) + offsets
         context_valid = (raw_context_indices >= 0) & (

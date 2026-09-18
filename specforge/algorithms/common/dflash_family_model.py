@@ -441,9 +441,11 @@ class OnlineDFlashModel(nn.Module):
             "block_size": self.block_size,
             "device": device,
         }
-        if bool(getattr(self.draft_model, "include_anchor_context", False)):
+        if getattr(self.draft_model, "fixed_context_window", None) is not None:
             mask_args.update(
-                include_anchor_context=True,
+                include_anchor_context=bool(
+                    getattr(self.draft_model, "include_anchor_context", False)
+                ),
                 parallel_draft_visibility=True,
                 sliding_window=int(self.draft_model.fixed_context_window),
             )

@@ -455,10 +455,10 @@ class TestDeepseekV4DSparkArchitecture(unittest.TestCase):
             block_size=5,
             device=torch.device("cpu"),
             sliding_window=8,
-            include_anchor_context=True,
+            include_anchor_context=False,
             parallel_draft_visibility=True,
         )
-        draft_positions = anchors[:, :, None] + 1 + torch.arange(5)
+        draft_positions = anchors[:, :, None] + torch.arange(5)
         positions = torch.cat(
             (torch.arange(10).view(1, -1), draft_positions.view(1, -1)), dim=1
         )
@@ -518,7 +518,7 @@ class TestDeepseekV4DSparkArchitecture(unittest.TestCase):
         self.assertIsNotNone(draft.mtp[2].markov_head.markov_w2.weight.grad)
         self.assertIsNotNone(draft.mtp[2].confidence_head.proj.weight.grad)
 
-    def test_v4_mask_includes_anchor_and_all_parallel_draft_tokens(self):
+    def test_v4_mask_excludes_the_anchor_row_and_sees_all_parallel_draft_tokens(self):
         mask = create_dflash_sdpa_mask(
             anchor_positions=torch.tensor([[3]]),
             block_keep_mask=torch.tensor([[True]]),
@@ -526,11 +526,11 @@ class TestDeepseekV4DSparkArchitecture(unittest.TestCase):
             block_size=5,
             device=torch.device("cpu"),
             sliding_window=3,
-            include_anchor_context=True,
+            include_anchor_context=False,
             parallel_draft_visibility=True,
         )[0, 0]
 
-        expected_context = torch.tensor([False, True, True, True, False, False])
+        expected_context = torch.tensor([True, True, True, False, False, False])
         self.assertTrue(torch.equal(mask[0, :6], expected_context))
         self.assertTrue(mask[:, 6:].all())
 
@@ -1214,7 +1214,7 @@ class ContextBeyondWindowTest(unittest.TestCase):
 
     def _draft(self, target, noise, anchors):
         length = target.shape[1]
-        draft_positions = anchors[:, None] + 1 + torch.arange(self.block)
+        draft_positions = anchors[:, None] + torch.arange(self.block)
         positions = torch.cat(
             (torch.arange(length), draft_positions.reshape(-1))
         ).unsqueeze(0)
@@ -1233,7 +1233,7 @@ class ContextBeyondWindowTest(unittest.TestCase):
 
     def test_rows_before_the_window_do_not_change_the_output(self):
         anchors, target, noise = self._case(40)
-        first_read = int(anchors[0]) - self.window + 1
+        first_read = int(anchors[0]) - self.window
         perturbed = target.clone()
         perturbed[:, :first_read] = torch.randn_like(perturbed[:, :first_read]) * 100
 
@@ -1246,7 +1246,7 @@ class ContextBeyondWindowTest(unittest.TestCase):
 
     def test_a_row_inside_the_window_does_change_the_output(self):
         anchors, target, noise = self._case(40)
-        first_read = int(anchors[0]) - self.window + 1
+        first_read = int(anchors[0]) - self.window
         perturbed = target.clone()
         perturbed[:, first_read] += 1
 
@@ -1255,9 +1255,80 @@ class ContextBeyondWindowTest(unittest.TestCase):
         )
         self.assertGreater(difference.abs().max().item(), 1e-4)
 
+    def test_the_anchor_row_is_never_read(self):
+        # Serving drafts from the bonus token, whose target state does not
+        # exist yet: the block may read only the rows before its anchor.
+        length = 40
+        anchors = torch.tensor([length - 3])
+        target = torch.randn(1, length, 3 * self.width)
+        noise = torch.randn(1, self.block, self.width)
+        perturbed = target.clone()
+        perturbed[:, int(anchors[0]) :] = torch.randn_like(
+            perturbed[:, int(anchors[0]) :]
+        ) * 100
+
+        assert_close(
+            self._draft(perturbed, noise, anchors),
+            self._draft(target, noise, anchors),
+            rtol=0,
+            atol=0,
+        )
+
+        before = target.clone()
+        before[:, int(anchors[0]) - 1] += 1
+        difference = self._draft(before, noise, anchors) - self._draft(
+            target, noise, anchors
+        )
+        self.assertGreater(difference.abs().max().item(), 1e-4)
+
+    def test_training_blocks_line_up_with_the_serving_query_block(self):
+        # vLLM / vLLM-Ascend (sample_from_anchor): context rows <= p, the bonus
+        # token x_{p+1} at position p+1, predictions x_{p+2}... With anchor
+        # a = p+1 that is: block at positions a.., anchor token in slot 0,
+        # labels from a+1, and no row at or after a in the window.
+        config = self.config
+        model = OnlineDSparkModel(
+            draft_model=self.draft,
+            target_lm_head=nn.Linear(self.width, config.vocab_size, bias=False),
+            target_embed_tokens=nn.Embedding(config.vocab_size, self.width),
+            mask_token_id=config.dspark_noise_token_id,
+            block_size=self.block,
+            attention_backend="eager",
+            num_anchors=1,
+            objective_chunk_blocks=1,
+        )
+        length, anchor = 24, 15
+        input_ids = torch.randint(0, config.vocab_size - 1, (1, length))
+        hidden = torch.randn(1, length, 3 * self.width)
+        fixed = (torch.tensor([[anchor]]), torch.tensor([[True]]))
+
+        self.assertEqual(
+            model._create_position_ids(fixed[0]).tolist(),
+            [list(range(anchor, anchor + self.block))],
+        )
+        target_ids, _, _ = model._build_dspark_labels_and_mask(
+            input_ids, torch.ones(1, length), fixed[0], fixed[1]
+        )
+        self.assertEqual(
+            target_ids[0, 0].tolist(),
+            input_ids[0, anchor + 1 : anchor + 1 + self.block].tolist(),
+        )
+
+        def blocks(states):
+            with mock.patch.object(
+                model, "_sample_anchor_positions", return_value=fixed
+            ), torch.no_grad():
+                return model._forward_draft_blocks(
+                    input_ids, states, torch.ones(1, length)
+                )[2]
+
+        leaked = hidden.clone()
+        leaked[:, anchor:] = torch.randn_like(leaked[:, anchor:]) * 100
+        assert_close(blocks(leaked), blocks(hidden), rtol=0, atol=0)
+
     def test_dropping_the_prefix_and_renumbering_positions_matches(self):
         anchors, target, noise = self._case(512)
-        start = int(anchors[0]) - self.window + 1
+        start = int(anchors[0]) - self.window
 
         assert_close(
             self._draft(target[:, start:], noise, anchors - start),
