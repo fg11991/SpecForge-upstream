@@ -56,6 +56,25 @@ two-node migration of the 64K Kimi K3 continual run. Its dedicated
 SGLang revision and patch target, preserves the old effective global batch and
 prompt order, and documents the TP8 capture plus four-rank trainer topology.
 
+The `qwen3.8-27b-dspark-offline-npu.yaml` recipe reuses the Qwen3.6-27B DSpark
+recipe on Ascend NPUs from precomputed features. The two targets are the same
+architecture -- their `config.json` files agree field for field and both report
+a `total_size` of 55,562,855,904 bytes -- so the capture layer ids, mask token,
+vocabulary and draft hyperparameters carry over, and a Qwen3.6 draft checkpoint
+is a valid `model.draft_checkpoint_path`. Its draft config is the one place
+where the two differ on purpose: `configs/qwen3.8-27b-dspark.json` mirrors the
+target's Gated Attention shape (24 query heads, 4 KV heads, `head_dim` 256)
+instead of Qwen3.6's 32/8/128.
+
+What does not carry over is the corpus. `chat_template: qwen3.8` is a copy of
+`qwen3.5` -- the turn markers are the same -- but the Jinja in the Qwen3.8
+model directory is not: it dropped the fallback that split a trailing
+`</think>` out of an assistant turn's `content`, and reads
+`message.reasoning_content` alone. Rows that keep their chain of thought inline
+render an empty `<think></think>` shell that the loss mask then starts on.
+Normalize them with `scripts/normalize_thinking_field.py`;
+`scripts/regenerate_train_data.py --reasoning save` already emits that shape.
+
 Before running a recipe, update model/data paths and create any referenced
 offline feature or vocabulary-mapping artifacts. Managed-local recipes
 intentionally record their GPU allocation and loopback services. External

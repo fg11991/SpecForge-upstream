@@ -1,0 +1,94 @@
+# Qwen3.8-27B DSpark draft training on Ascend NPUs from offline features.
+#
+# Qwen3.8-27B and Qwen3.6-27B are the same architecture: their config.json
+# files agree field for field, and both index.json files report a total_size of
+# 55,562,855,904 bytes. The capture layer ids, mask token and vocabulary are
+# therefore carried over from the Qwen3.6 recipe unchanged, and a Qwen3.6 draft
+# checkpoint is a valid warm start (model.draft_checkpoint_path).
+#
+# What does not carry over is the corpus. Qwen3.6's chat template split a
+# trailing </think> out of an assistant turn's content; Qwen3.8's reads
+# message.reasoning_content and nothing else. A row that keeps its chain of
+# thought inline therefore renders an empty <think></think> shell before the
+# real one, and since the assistant header ends in "<think>\n" the loss mask
+# starts on that shell -- the drafter learns to open a thought and immediately
+# close it. Normalize the corpus first:
+#
+#   python scripts/normalize_thinking_field.py \
+#       --input-file-path <corpus>.jsonl --output-file-path <corpus>.norm.jsonl
+#
+# scripts/regenerate_train_data.py --reasoning save already writes that shape.
+#
+# Capture the five layers first with scripts/prepare_hidden_states.py, using
+# this same tokenizer, template and max_length, then point
+# data.hidden_states_path at its output. Replace local paths before launch.
+model:
+  target_model_path: Qwen/Qwen3.8-27B
+  draft_model_config: configs/qwen3.8-27b-dspark.json
+  target_backend: sglang
+  trust_remote_code: true
+  # Qwen3.8-27B is a VL model; its text embeddings sit under language_model.
+  embedding_key: "model.language_model.embed_tokens.weight"
+  torch_dtype: "bfloat16"
+  mask_token_id: 248070
+  # Vocabulary pruning is unchanged from Qwen3.6 and needs no re-capture: the
+  # DSpark offline features carry no vocabulary dimension. Add
+  # model.vocab_mapping_path plus draft_vocab_size in the draft config to reuse
+  # the 32k/64k recipes.
+
+data:
+  hidden_states_path: ./cache/hidden_states/qwen3.8-27b-dspark
+  max_length: 4096
+  chat_template: qwen3.8
+  cache_dir: cache
+  build_dataset_num_proc: 64
+
+training:
+  strategy: dspark
+  num_epochs: 10
+  # Portable eight-rank equivalent of the source recipe's global batch 512.
+  # Keep batch_size * accumulation_steps * world_size == 512 when the rank
+  # count changes: 32 on two eight-rank nodes, 512 on a single rank.
+  batch_size: 1
+  accumulation_steps: 64
+  learning_rate: 0.0006
+  warmup_ratio: 0.04
+  max_grad_norm: 1.0
+  # Carried over from the Qwen3.6 recipe, where a recorded run lost ~4000 steps
+  # of progress four times in 10480 steps: accuracy fell from 0.55 to 0.15
+  # within ten steps and took 60-820 steps to climb back. Every onset coincided
+  # with a gradient norm of 5.6-30.1 against a healthy maximum of 1.5.
+  # max_grad_norm did not help -- it bounds the norm, not the direction, and
+  # AdamW's per-parameter step is nearly invariant to a global rescale. On that
+  # run's grad-norm trace a limit of 10x the running geometric mean caught all
+  # four onsets and skipped none of the 858 healthy steps.
+  grad_spike_skip: "on"
+  grad_spike_ratio: 10.0
+  # beta2=0.999 gives exp_avg_sq a ~1000-step memory, which is what stretched
+  # each of those events into hundreds of steps of suppressed learning rate.
+  adam_beta2: 0.95
+  num_anchors: 512
+  loss_decay_gamma: 4.0
+  objective_chunk_blocks: 128
+  # flex_attention does not exist on Ascend. sdpa is what the Qwen3.6 NPU runs
+  # used and is the right default for this drafter's shape. If its GQA path
+  # costs too much -- head_dim 256 doubles every K/V tensor against Qwen3.6's
+  # draft, and SDPA expands the 4 KV heads to all 24 -- measure "eager", whose
+  # einsum contraction never materializes that expansion.
+  attention_backend: sdpa
+  save_interval: 125
+  log_interval: 20
+  dist_timeout: 30
+  seed: 42
+
+tracking:
+  report_to: tensorboard
+
+run_id: qwen3.8-27b-dspark-offline-npu
+output_dir: outputs/qwen3.8-27b-dspark-offline-npu
+
+deployment:
+  mode: local_colocated
+  trainer:
+    nnodes: 1
+    nproc_per_node: 8

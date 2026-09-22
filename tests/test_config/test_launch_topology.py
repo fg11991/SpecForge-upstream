@@ -77,6 +77,7 @@ EXPECTED_NPROC_PER_NODE = {
     "qwen3.6-27b-dflash-online.yaml": 8,
     "qwen3.6-27b-domino-online.yaml": 8,
     "qwen3.6-27b-dspark-disaggregated.yaml": 1,
+    "qwen3.8-27b-dspark-offline-npu.yaml": 8,
     "qwq-32b-eagle3-online.yaml": 4,
 }
 
@@ -350,7 +351,7 @@ def _recipes() -> dict[str, Path]:
 class ExampleLaunchTopologyTest(unittest.TestCase):
     def test_every_recipe_has_the_explicit_golden_topology(self):
         recipes = _recipes()
-        self.assertEqual(len(EXPECTED_NPROC_PER_NODE), 67)
+        self.assertEqual(len(EXPECTED_NPROC_PER_NODE), 68)
         self.assertEqual(set(recipes), set(EXPECTED_NPROC_PER_NODE))
 
         for filename, nproc_per_node in EXPECTED_NPROC_PER_NODE.items():

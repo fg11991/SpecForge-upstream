@@ -718,6 +718,7 @@ class TestPackageArchitecture(unittest.TestCase):
                 "qwen3-8b-dspark.json",
                 "qwen3-8b-dspark-draftvocab32k.json",
                 "qwen3.6-27b-dspark.json",
+                "qwen3.8-27b-dspark.json",
             },
         )
         for name, payload in dspark_configs.items():
