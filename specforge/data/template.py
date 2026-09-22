@@ -401,6 +401,43 @@ TEMPLATE_REGISTRY.register(
     ),
 )
 
+# Qwen3.8 shares Qwen3.6's architecture and its turn markers, so these entries
+# are field-for-field copies of the Qwen3.5 ones, pinned as such by
+# Qwen38TemplateTest. They exist so a Qwen3.8 recipe does not have to name
+# "qwen3.5", and so a future divergence has somewhere to land.
+#
+# The rendering difference between the two generations is NOT expressible here:
+# the Jinja comes from the model directory, not from this registry. Qwen3.8
+# dropped the fallback that split a trailing </think> out of `content`, so an
+# assistant turn that carries its chain of thought inline renders an empty
+# <think></think> shell followed by the raw markers -- and because the
+# assistant header ends in "<think>\n", the loss mask then starts on that
+# empty shell. Feed this template canonical `reasoning_content` rows; see
+# scripts/normalize_thinking_field.py.
+TEMPLATE_REGISTRY.register(
+    name="qwen3.8",
+    template=ChatTemplate(
+        assistant_header="<|im_start|>assistant\n<think>\n",
+        user_header="<|im_start|>user\n",
+        system_prompt="",
+        end_of_turn_token="<|im_end|>\n",
+        parser_type="thinking",
+        enable_thinking=True,
+    ),
+)
+
+TEMPLATE_REGISTRY.register(
+    name="qwen3.8-preformatted",
+    template=ChatTemplate(
+        assistant_header="<|im_start|>assistant\n<think>\n",
+        user_header="<|im_start|>user\n",
+        system_prompt="",
+        end_of_turn_token="<|im_end|>",
+        parser_type="thinking",
+        enable_thinking=True,
+    ),
+)
+
 TEMPLATE_REGISTRY.register(
     name="inkling-thinking",
     template=ChatTemplate(
