@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 620" width="1440" height="620" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arrd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/>
+    </marker>
+    <style>
+      .h { font-size: 17px; font-weight: 700; fill: #0f172a; }
+      .sub { font-size: 12.5px; fill: #475569; }
+      .b { font-size: 13px; fill: #1e293b; }
+      .bi { font-size: 13px; fill: #475569; }
+      .k { font-weight: 700; }
+      .m { font-family: 'SF Mono','Menlo','Consolas',monospace; font-size: 12px; }
+      .lab { font-size: 12px; fill: #334155; text-anchor: middle; }
+      .in { font-size: 13px; fill: #1e293b; text-anchor: middle; }
+      .inh { font-size: 14px; font-weight: 700; fill: #0f172a; text-anchor: middle; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1440" height="620" fill="#ffffff"/>
+
+  <!-- ===== inputs ===== -->
+  <rect x="20" y="16" width="290" height="92" rx="8" fill="#f8fafc" stroke="#94a3b8"/>
+  <text class="inh" x="165" y="42">训练数据 约 430k（自蒸馏）</text>
+  <text class="in" x="165" y="66">EagleChat 300k · 电信 45k · 工具调用 80k</text>
+  <text class="in" x="165" y="89">约一半带 CoT · 超长 16,384 的剔除</text>
+
+  <rect x="390" y="16" width="290" height="92" rx="8" fill="#f8fafc" stroke="#94a3b8"/>
+  <text class="inh" x="535" y="42">官方 DSpark 草稿权重</text>
+  <text class="in" x="535" y="66"><tspan class="m">mtp.0/1/2</tspan>，ModelSlim W8A8</text>
+  <text class="in" x="535" y="89">随 DeepSeek-V4-Flash-0731 发布</text>
+
+  <line x1="165" y1="108" x2="165" y2="138" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
+  <line x1="535" y1="108" x2="535" y2="138" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
+  <!-- official weights -> exporter (reference only) -->
+  <path d="M680,62 H905 V138" fill="none" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#arrd)"/>
+  <text class="lab" x="820" y="54">dtype 与量化描述逐条对照</text>
+
+  <!-- ===== stage ① ===== -->
+  <rect x="20" y="140" width="290" height="330" rx="10" fill="#ffffff" stroke="#2563eb" stroke-width="1.6"/>
+  <path d="M20,150 a10,10 0 0 1 10,-10 h270 a10,10 0 0 1 10,10 v46 h-290 z" fill="#dbeafe"/>
+  <text class="h" x="36" y="167">① 特征采集</text>
+  <text class="sub" x="36" y="188">昇腾 · sglang 0.5.14（补丁接入 aux 捕获）</text>
+  <text class="b" x="36" y="222">对话渲染：vLLM 0.27 的 DSV4 encoder</text>
+  <text class="bi" x="48" y="243">与服务端逐字节一致</text>
+  <text class="b" x="36" y="270">目标模型 V4-Flash-0731 W8A8 前向</text>
+  <text class="b" x="36" y="297">取第 <tspan class="k">40 / 41 / 42</tspan> 层（0-based）</text>
+  <text class="b" x="36" y="321">每层 4 路 mHC 流取平均 → <tspan class="k">12,288 维</tspan></text>
+  <text class="b" x="36" y="348">落盘：aux hidden、<tspan class="m">input_ids</tspan>、</text>
+  <text class="b" x="48" y="369"><tspan class="m">loss_mask</tspan>、最后一层 hidden</text>
+  <text class="bi" x="48" y="390">（最后一层用来算教师分布）</text>
+  <line x1="36" y1="414" x2="294" y2="414" stroke="#e2e8f0"/>
+  <text class="bi" x="36" y="444">8 机 64 卡 · 约 24 h</text>
+
+  <!-- ===== stage ② ===== -->
+  <rect x="390" y="140" width="290" height="330" rx="10" fill="#ffffff" stroke="#7c3aed" stroke-width="1.6"/>
+  <path d="M390,150 a10,10 0 0 1 10,-10 h270 a10,10 0 0 1 10,10 v46 h-290 z" fill="#ede9fe"/>
+  <text class="h" x="406" y="167">② 训练</text>
+  <text class="sub" x="406" y="188">昇腾 A2 · SpecForge</text>
+  <text class="b" x="406" y="222">warm start：官方 <tspan class="m">mtp.*</tspan>（INT8 反量化）</text>
+  <text class="b" x="406" y="246">embedding / 输出头：草稿自带，冻结</text>
+  <text class="b" x="406" y="270">3 stage · MoE 256 路由 + 1 共享 · top-6</text>
+  <text class="b" x="406" y="294"><tspan class="k">EP=8</tspan>（节点内）× <tspan class="k">DP=8</tspan>（节点间，DDP）</text>
+  <text class="b" x="406" y="318">每序列 512 锚点 · <tspan class="m">block_size=5</tspan></text>
+  <text class="b" x="406" y="342">块位置 a…a+4 · 上下文 <tspan class="k">[a−128, a−1]</tspan></text>
+  <text class="b" x="406" y="366">教师：目标 lm_head(最后一层 hidden)</text>
+  <text class="b" x="406" y="390">损失：CE + L1 + confidence BCE</text>
+  <line x1="406" y1="414" x2="664" y2="414" stroke="#e2e8f0"/>
+  <text class="bi" x="406" y="444">40,392 步 · 8 机 64 卡 · 约 4.5 天</text>
+
+  <!-- ===== stage ③ ===== -->
+  <rect x="760" y="140" width="290" height="330" rx="10" fill="#ffffff" stroke="#d97706" stroke-width="1.6"/>
+  <path d="M760,150 a10,10 0 0 1 10,-10 h270 a10,10 0 0 1 10,10 v46 h-290 z" fill="#fef3c7"/>
+  <text class="h" x="776" y="167">③ 导出</text>
+  <text class="sub" x="776" y="188">BF16 训练产物 → ModelSlim W8A8</text>
+  <text class="b" x="776" y="222">保存 checkpoint 时直接写出</text>
+  <text class="bi" x="788" y="243">BF16 HF 草稿目录（不构造模型）</text>
+  <text class="b" x="776" y="270">W8A8 导出器，只做 <tspan class="m">linear_quant</tspan>：</text>
+  <text class="b" x="788" y="294">· 逐输出通道对称 INT8</text>
+  <text class="b" x="788" y="318">· 不重跑 QuaRot（已折进 0731）</text>
+  <text class="b" x="788" y="342">· FLOAT 张量继承官方 dtype</text>
+  <text class="b" x="788" y="366">· 生成 <tspan class="m">quant_model_description.json</tspan></text>
+  <line x1="776" y1="414" x2="1034" y2="414" stroke="#e2e8f0"/>
+  <text class="bi" x="776" y="444"><tspan class="m">--verify</tspan>：反量化误差 ≤ 0.5 LSB</text>
+
+  <!-- ===== stage ④ ===== -->
+  <rect x="1130" y="140" width="290" height="330" rx="10" fill="#ffffff" stroke="#059669" stroke-width="1.6"/>
+  <path d="M1130,150 a10,10 0 0 1 10,-10 h270 a10,10 0 0 1 10,10 v46 h-290 z" fill="#d1fae5"/>
+  <text class="h" x="1146" y="167">④ 服务与评测</text>
+  <text class="sub" x="1146" y="188">vLLM-Ascend（vLLM 0.27）</text>
+  <text class="b" x="1146" y="222">目标模型：W8A8 checkpoint，不改写</text>
+  <text class="b" x="1146" y="246">草稿：独立目录，经 <tspan class="m">speculative_config</tspan></text>
+  <text class="b" x="1158" y="270"><tspan class="m">"quantization": "ascend"</tspan></text>
+  <text class="b" x="1158" y="294"><tspan class="m">num_speculative_tokens=5</tspan></text>
+  <text class="b" x="1146" y="318">A3（910C）8 卡 · 并发 4 · greedy</text>
+  <text class="b" x="1146" y="342">链路无损：往返 55.5% / 原生 55.4%</text>
+  <line x1="1146" y1="366" x2="1404" y2="366" stroke="#e2e8f0"/>
+  <text class="b" x="1146" y="392">领域集接受率（step 40,392）：</text>
+  <text class="b" x="1158" y="416">思考 60.9% → <tspan class="k" fill="#047857">67.9%</tspan></text>
+  <text class="b" x="1158" y="440">非思考 69.4% → <tspan class="k" fill="#047857">72.0%</tspan></text>
+
+  <!-- ===== stage arrows ===== -->
+  <line x1="310" y1="305" x2="388" y2="305" stroke="#475569" stroke-width="1.8" marker-end="url(#arr)"/>
+  <text class="lab" x="350" y="293">离线特征</text>
+  <text class="lab" x="350" y="325">约 41 TB</text>
+
+  <line x1="680" y1="305" x2="758" y2="305" stroke="#475569" stroke-width="1.8" marker-end="url(#arr)"/>
+  <text class="lab" x="720" y="293">HF 目录</text>
+  <text class="lab" x="720" y="325">BF16</text>
+
+  <line x1="1050" y1="305" x2="1128" y2="305" stroke="#475569" stroke-width="1.8" marker-end="url(#arr)"/>
+  <text class="lab" x="1090" y="293">草稿目录</text>
+  <text class="lab" x="1090" y="325">W8A8</text>
+
+  <!-- ===== train/serve contract band ===== -->
+  <line x1="165" y1="470" x2="165" y2="508" stroke="#94a3b8" stroke-dasharray="3 3"/>
+  <line x1="535" y1="470" x2="535" y2="508" stroke="#94a3b8" stroke-dasharray="3 3"/>
+  <line x1="1275" y1="470" x2="1275" y2="508" stroke="#94a3b8" stroke-dasharray="3 3"/>
+  <rect x="20" y="508" width="1400" height="92" rx="8" fill="#f1f5f9" stroke="#94a3b8" stroke-dasharray="6 4"/>
+  <text x="40" y="536" font-size="14.5" font-weight="700" fill="#0f172a">训推一致契约：训练侧的每一项都与服务端逐位对照，而不是按对官方结构的理解去实现</text>
+  <text class="b" x="40" y="562">对话渲染 = 服务端 vLLM encoder　·　取层 40/41/42 + mHC 平均，与 vLLM / vLLM-Ascend / 上游 sglang 一致　·　embedding 与输出头用草稿自带的一组</text>
+  <text class="b" x="40" y="585">草稿块槽位 0 = bonus token，位置 a…a+4，只看位置 ≤ a−1 的目标 hidden（§4.2 泄漏即出在这里）　·　导出往返不损失接受率（§4.4）</text>
+</svg>
