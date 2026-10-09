@@ -445,6 +445,14 @@ attention 张量就对不上。判断依据是两边的 `configs/*.json`，不�
 | `compare_draft_to_official.py` | 回答一个问题：热启动到底生效没有。随机初始化的草稿模型在每个张量上的 relative L2 都接近 sqrt(2)，真从官方权重微调出来的低好几个数量级。**看 `relative_l2` 不要看 `cosine`**——余弦对大矩阵上优化器真正造成的位移几乎不敏感，而且在半亿元素上用 float32 算本身就不可靠（实测在 bit 完全相同的张量上读出过 1.22）。 |
 | `audit_deepseek_v4_dspark_checkpoint.py` | 官方 V4 DSpark checkpoint 的只读结构 + 量化审计：读 safetensors header，列出所有 `mtp.*` 张量，和 meta device 上的 SpecForge 模型对名字和形状；不加 `--metadata-only` 还会抽一个 FP4 expert 和一个 block-FP8 投影跟 DeepSeek `convert.py` 的等价实现对拍。不修改任何文件。 |
 
+`warm_start_from_mtp.py`：Qwen3.8-Flash-Next 的 MoE 草稿从目标自带的 MTP 层热启动。读目标目录里
+`mtp.layers.0.*`（官方 BF16，或把 MTP 原样透传成 BF16 的 W8A8 导出都行），把 attention（含输出门）、
+q/k norm（目标是 `x*(1+w)`、草稿是 `x*w`，拷贝时加 1）、router、路由专家（`gate_up_proj` 拆成
+`gate_proj`/`up_proj`）和共享专家拷进草稿的每一层，其余（`fc`、层 norm、Markov / confidence head）
+保持随机初始化，写成预训练目录，训练时 `model.draft_checkpoint_path=<目录>`；EP 下每个 rank 只加载
+自己那份专家。64 专家组必须指明从哪些 MTP 专家开始：`--expert-ids`（逗号列表或 JSON 文件）或
+`--expert-selection stride`（等间隔）。只用 CPU；draft 直接按 BF16 构造（512 专家组 24.3 GiB，64 专家组 3.7 GiB），再加读入的 MTP 层约 4.8 GiB，512 专家组按峰值约 32 GiB 主机内存准备。
+
 ### 4.6 设备与算子探针
 
 | 脚本 | 用途 |
