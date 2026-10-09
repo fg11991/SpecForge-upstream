@@ -75,6 +75,18 @@ render an empty `<think></think>` shell that the loss mask then starts on.
 Normalize them with `scripts/normalize_thinking_field.py`;
 `scripts/regenerate_train_data.py --reasoning save` already emits that shape.
 
+The `qwen3.8-flash-next-dspark-offline-npu.yaml` recipe trains a MoE drafter
+for the MoE Qwen3.8-Flash-Next (`qwen4_exp`) target, in two arms that differ
+only in the routed-expert count: `configs/qwen3.8-flash-next-dspark-moe64.json`
+(2.0B, data parallel) and `configs/qwen3.8-flash-next-dspark-moe512.json`
+(13.0B, expert parallel over the node). Both mirror the target's MTP layer --
+24 query and 2 KV heads of 256, a gated attention output, RoPE on 64 of the 256
+channels, Qwen routing with the target's 640-wide experts -- so it can
+warm-start them. The taps are the full-attention layers 3, 15, 23, 35 and 43,
+each read through the next layer's gated read of the 4-stream residual. The
+features come from `scripts/prepare_hidden_states.py --target-backend hf`,
+since no serving engine runs this target on A2.
+
 Before running a recipe, update model/data paths and create any referenced
 offline feature or vocabulary-mapping artifacts. Managed-local recipes
 intentionally record their GPU allocation and loopback services. External

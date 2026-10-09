@@ -357,9 +357,7 @@ class TrainerCore:
         # metric reduction at one collective per optimizer step.
         detached_loss = out.loss.detach().reshape(())
         self._loss_total = (
-            detached_loss
-            if self._loss_micro == 0
-            else self._loss_total + detached_loss
+            detached_loss if self._loss_micro == 0 else self._loss_total + detached_loss
         )
         self._loss_micro += 1
         loss = loss / self.accumulation_steps
@@ -941,19 +939,19 @@ class TrainerController:
             if full["model"]
             else None
         )
-        expert_parallel_size = int(
-            self.checkpoint_extra.get("expert_parallel_size", 1)
-        )
+        expert_parallel_size = int(self.checkpoint_extra.get("expert_parallel_size", 1))
         if expert_parallel_size > 1 and local_draft_state:
+            from specforge.training.checkpoint import is_routed_expert_key
+
             local_expert_state = {
                 name: tensor
                 for name, tensor in local_draft_state.items()
-                if ".ffn.experts." in name
+                if is_routed_expert_key(name)
             }
             shared_draft_state = {
                 name: tensor
                 for name, tensor in local_draft_state.items()
-                if ".ffn.experts." not in name
+                if not is_routed_expert_key(name)
             }
         else:
             local_expert_state = local_draft_state

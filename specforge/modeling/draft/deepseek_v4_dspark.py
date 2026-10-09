@@ -24,6 +24,7 @@ import torch.utils.checkpoint
 from torch import nn
 from transformers import PretrainedConfig, PreTrainedModel
 
+from .expert_parallel import _CopyToExpertParallel, _draft_ep_layout
 from .registry import register_draft
 from .vocab_mixin import DraftVocabMappingMixin
 
@@ -230,17 +231,18 @@ def _apply_interleaved_rope(
             raise ValueError("YaRN requires positive factor and original context")
 
         def correction_dim(rotations: float) -> float:
-            return rope_dim * math.log(
-                original / (rotations * 2.0 * math.pi)
-            ) / (2.0 * math.log(theta))
+            return (
+                rope_dim
+                * math.log(original / (rotations * 2.0 * math.pi))
+                / (2.0 * math.log(theta))
+            )
 
         low = max(math.floor(correction_dim(beta_fast)), 0)
         high = min(math.ceil(correction_dim(beta_slow)), rope_dim - 1)
         if low == high:
             high += 1e-3
         ramp = (
-            torch.arange(rope_dim // 2, device=x.device, dtype=torch.float32)
-            - low
+            torch.arange(rope_dim // 2, device=x.device, dtype=torch.float32) - low
         ) / (high - low)
         smooth = 1.0 - ramp.clamp(0.0, 1.0)
         frequencies = frequencies / factor * (1.0 - smooth) + frequencies * smooth
@@ -463,9 +465,7 @@ class DeepseekV4DSparkAttention(nn.Module):
             bias = queries.new_zeros(batch, 1, query_len, kv.shape[1])
         bias = bias.expand(batch, num_heads, query_len, kv.shape[1])
         sink = self.attn_sink.to(queries.dtype).view(1, -1, 1, 1)
-        bias = torch.cat(
-            (bias, sink.expand(batch, num_heads, query_len, 1)), dim=-1
-        )
+        bias = torch.cat((bias, sink.expand(batch, num_heads, query_len, 1)), dim=-1)
 
         chunk = _sdpa_head_chunk()
         if chunk <= 0 or chunk >= num_heads:
@@ -578,12 +578,8 @@ class DeepseekV4DSparkAttention(nn.Module):
             scores = self._apply_mask(scores * self.scaling, attention_mask)
             # The learned sink is an additional zero-valued key: it contributes
             # to the softmax denominator but never to the value numerator.
-            sink = self.attn_sink.view(1, -1, 1, 1).expand(
-                batch, -1, query_len, 1
-            )
-            probabilities = torch.softmax(
-                torch.cat((scores, sink), dim=-1), dim=-1
-            )
+            sink = self.attn_sink.view(1, -1, 1, 1).expand(batch, -1, query_len, 1)
+            probabilities = torch.softmax(torch.cat((scores, sink), dim=-1), dim=-1)
             output = torch.einsum(
                 "bhqk,bkd->bqhd", probabilities[..., :-1], kv.float()
             ).to(x.dtype)
@@ -664,9 +660,9 @@ class DeepseekV4Gate(nn.Module):
         if self.training:
             with torch.no_grad():
                 self._routing_counts.add_(
-                    torch.bincount(
-                        indices.reshape(-1), minlength=self.bias.numel()
-                    ).to(self._routing_counts)
+                    torch.bincount(indices.reshape(-1), minlength=self.bias.numel()).to(
+                        self._routing_counts
+                    )
                 )
         weights = original_scores.gather(1, indices)
         if self.score_func != "softmax":
@@ -717,37 +713,6 @@ class DeepseekV4Expert(nn.Module):
         return self.w2(hidden.to(x.dtype))
 
 
-class _CopyToExpertParallel(torch.autograd.Function):
-    """Identity in forward, sum local routed-input gradients in backward."""
-
-    @staticmethod
-    def forward(ctx, value: torch.Tensor, group):
-        ctx.group = group
-        # Returning the input object directly lets autograd elide this boundary
-        # in some versions. A clone makes the backward collective explicit.
-        return value.clone()
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        gradient = grad_output.clone()
-        dist.all_reduce(gradient, group=ctx.group)
-        return gradient, None
-
-
-def _draft_ep_layout():
-    if not dist.is_available() or not dist.is_initialized():
-        return None, 0, 1
-    try:
-        from specforge.distributed import get_draft_ep_group
-
-        group = get_draft_ep_group()
-    except (ImportError, AttributeError):
-        group = None
-    if group is None:
-        return None, 0, 1
-    return group, dist.get_rank(group), dist.get_world_size(group)
-
-
 class DeepseekV4MoE(nn.Module):
     """Official replicated-token/local-expert MoE, using HCCL on Ascend."""
 
@@ -767,9 +732,11 @@ class DeepseekV4MoE(nn.Module):
         self.gate = DeepseekV4Gate(config)
         self.experts = nn.ModuleList(
             [
-                DeepseekV4Expert(config)
-                if self.start_expert <= expert_id < self.end_expert
-                else None
+                (
+                    DeepseekV4Expert(config)
+                    if self.start_expert <= expert_id < self.end_expert
+                    else None
+                )
                 for expert_id in range(self.n_experts)
             ]
         )
@@ -859,9 +826,7 @@ class DeepseekV4MoE(nn.Module):
             local_routed = local_routed.index_add(
                 0,
                 token,
-                expert(
-                    routed_input[token], weights[token, top, None]
-                ).float(),
+                expert(routed_input[token], weights[token, top, None]).float(),
             )
         shared = self.shared_experts(flat)
         if self.ep_size > 1:
@@ -896,16 +861,12 @@ class DeepseekV4DSparkBlock(nn.Module):
         self.hc_attn_fn = nn.Parameter(
             torch.empty(mix_hc, hc_width, dtype=torch.float32)
         )
-        self.hc_attn_base = nn.Parameter(
-            torch.zeros(mix_hc, dtype=torch.float32)
-        )
+        self.hc_attn_base = nn.Parameter(torch.zeros(mix_hc, dtype=torch.float32))
         self.hc_attn_scale = nn.Parameter(torch.ones(3, dtype=torch.float32))
         self.hc_ffn_fn = nn.Parameter(
             torch.empty(mix_hc, hc_width, dtype=torch.float32)
         )
-        self.hc_ffn_base = nn.Parameter(
-            torch.zeros(mix_hc, dtype=torch.float32)
-        )
+        self.hc_ffn_base = nn.Parameter(torch.zeros(mix_hc, dtype=torch.float32))
         self.hc_ffn_scale = nn.Parameter(torch.ones(3, dtype=torch.float32))
         if stage == 0:
             # The official DSpark module carries its own token embedding, which
@@ -919,17 +880,13 @@ class DeepseekV4DSparkBlock(nn.Module):
                 config.hidden_size,
                 bias=False,
             )
-            self.main_norm = DeepseekV4RMSNorm(
-                config.hidden_size, config.rms_norm_eps
-            )
+            self.main_norm = DeepseekV4RMSNorm(config.hidden_size, config.rms_norm_eps)
         if stage == config.dspark_num_layers - 1:
             # Likewise the drafter's own output head, which differs from the
             # target's by up to 4.4. Scoring draft hidden states with the
             # target head is what made a warm-started drafter behave like a
             # randomly initialized one.
-            self.head = nn.Linear(
-                config.hidden_size, config.vocab_size, bias=False
-            )
+            self.head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
             self.head.weight.requires_grad_(False)
             self.norm = DeepseekV4RMSNorm(config.hidden_size, config.rms_norm_eps)
             self.hc_head_fn = nn.Parameter(
@@ -951,9 +908,7 @@ class DeepseekV4DSparkBlock(nn.Module):
     ):
         shape = streams.shape
         flat = streams.flatten(2).float()
-        rsqrt = torch.rsqrt(
-            flat.square().mean(dim=-1, keepdim=True) + self.norm_eps
-        )
+        rsqrt = torch.rsqrt(flat.square().mean(dim=-1, keepdim=True) + self.norm_eps)
         mixes = F.linear(flat, fn.float()) * rsqrt
         hc = self.hc_mult
         pre_scale, post_scale, comb_scale = scale.float().unbind()
@@ -966,22 +921,21 @@ class DeepseekV4DSparkBlock(nn.Module):
             mixes[..., 2 * hc :].view(*mixes.shape[:-1], hc, hc) * comb_scale
             + base[2 * hc :].view(hc, hc).float()
         )
-        comb = sinkhorn_normalize(
-            comb_logits, self.hc_sinkhorn_iters, self.hc_eps
-        )
+        comb = sinkhorn_normalize(comb_logits, self.hc_sinkhorn_iters, self.hc_eps)
         collapsed = (pre.unsqueeze(-1) * flat.view(shape)).sum(dim=2)
         return collapsed.to(streams.dtype), post, comb
 
     def hc_head(self, streams: torch.Tensor) -> torch.Tensor:
         shape = streams.shape
         flat = streams.flatten(2).float()
-        rsqrt = torch.rsqrt(
-            flat.square().mean(dim=-1, keepdim=True) + self.norm_eps
-        )
+        rsqrt = torch.rsqrt(flat.square().mean(dim=-1, keepdim=True) + self.norm_eps)
         mixes = F.linear(flat, self.hc_head_fn.float()) * rsqrt
-        pre = torch.sigmoid(
-            mixes * self.hc_head_scale.float() + self.hc_head_base.float()
-        ) + self.hc_eps
+        pre = (
+            torch.sigmoid(
+                mixes * self.hc_head_scale.float() + self.hc_head_base.float()
+            )
+            + self.hc_eps
+        )
         return (pre.unsqueeze(-1) * flat.view(shape)).sum(dim=2).to(streams.dtype)
 
     @staticmethod
@@ -994,9 +948,9 @@ class DeepseekV4DSparkBlock(nn.Module):
         dtype = residual.dtype
         # Official mHC contracts the first combination axis. This is
         # comb.transpose(-1, -2) @ residual, not comb @ residual.
-        mixed_residual = (
-            comb.to(dtype).unsqueeze(-1) * residual.unsqueeze(-2)
-        ).sum(dim=2)
+        mixed_residual = (comb.to(dtype).unsqueeze(-1) * residual.unsqueeze(-2)).sum(
+            dim=2
+        )
         return post.to(dtype).unsqueeze(-1) * branch.unsqueeze(-2) + mixed_residual
 
     def forward(
@@ -1154,12 +1108,8 @@ def dequantize_v4_weight(
         expanded_scale = _decode_scale(scale).repeat_interleave(32, dim=-1)
         return (values * expanded_scale[..., : values.shape[-1]]).to(dtype)
     expanded = _decode_scale(scale)
-    expanded = expanded.repeat_interleave(128, dim=-2).repeat_interleave(
-        128, dim=-1
-    )
-    return (weight.float() * expanded[: weight.shape[-2], : weight.shape[-1]]).to(
-        dtype
-    )
+    expanded = expanded.repeat_interleave(128, dim=-2).repeat_interleave(128, dim=-1)
+    return (weight.float() * expanded[: weight.shape[-2], : weight.shape[-1]]).to(dtype)
 
 
 @register_draft
@@ -1302,8 +1252,7 @@ class DeepseekV4DSparkDraftModel(DraftVocabMappingMixin, PreTrainedModel):
             target_hidden = target_hidden.mean(dim=-2)
         if target_hidden.ndim != 3:
             raise ValueError(
-                "DeepSeek-V4 DSpark target_hidden must be [B,S,L*H] or "
-                "[B,S,hc,H]"
+                "DeepSeek-V4 DSpark target_hidden must be [B,S,L*H] or " "[B,S,hc,H]"
             )
         expected = self.config.hidden_size * len(self.target_layer_ids)
         if target_hidden.shape[-1] != expected:
@@ -1323,7 +1272,9 @@ class DeepseekV4DSparkDraftModel(DraftVocabMappingMixin, PreTrainedModel):
         **_kwargs,
     ) -> torch.Tensor:
         if noise_embedding is None or target_hidden is None:
-            raise ValueError("DeepSeek-V4 DSpark requires noise and target hidden states")
+            raise ValueError(
+                "DeepSeek-V4 DSpark requires noise and target hidden states"
+            )
         main_x = self._project_target_hidden(target_hidden)
         batch, query_length, width = noise_embedding.shape
         if query_length % self.block_size:
@@ -1350,9 +1301,7 @@ class DeepseekV4DSparkDraftModel(DraftVocabMappingMixin, PreTrainedModel):
         window = min(self.fixed_context_window, context_length)
         # [anchor - window, anchor): the anchor's own row is never read (see
         # include_anchor_context in __init__).
-        offsets = torch.arange(
-            -window, 0, device=main_x.device, dtype=anchors.dtype
-        )
+        offsets = torch.arange(-window, 0, device=main_x.device, dtype=anchors.dtype)
         raw_context_indices = anchors.unsqueeze(-1) + offsets
         context_valid = (raw_context_indices >= 0) & (
             raw_context_indices < context_length
@@ -1369,9 +1318,7 @@ class DeepseekV4DSparkDraftModel(DraftVocabMappingMixin, PreTrainedModel):
         # takes a 1-D index, so nothing is broadcast and nothing is
         # materialised.
         batch_offsets = (
-            torch.arange(
-                batch, device=main_x.device, dtype=context_indices.dtype
-            )
+            torch.arange(batch, device=main_x.device, dtype=context_indices.dtype)
             * context_length
         ).view(batch, 1, 1)
         flat_index = (context_indices + batch_offsets).reshape(-1)
@@ -1409,9 +1356,7 @@ class DeepseekV4DSparkDraftModel(DraftVocabMappingMixin, PreTrainedModel):
 
         compact_mask = torch.cat(
             (
-                context_valid.unsqueeze(-2).expand(
-                    -1, -1, self.block_size, -1
-                ),
+                context_valid.unsqueeze(-2).expand(-1, -1, self.block_size, -1),
                 torch.ones(
                     batch,
                     num_blocks,
@@ -1435,9 +1380,7 @@ class DeepseekV4DSparkDraftModel(DraftVocabMappingMixin, PreTrainedModel):
         streams = noise_embedding.view(
             batch, num_blocks, self.block_size, width
         ).reshape(batch * num_blocks, self.block_size, width)
-        streams = streams.unsqueeze(2).expand(
-            -1, -1, self.config.hc_mult, -1
-        )
+        streams = streams.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1)
         for block in self.mtp:
             streams = block(streams, main_x, position_ids, compact_mask)
         final = self.mtp[-1]
@@ -1664,9 +1607,10 @@ class DeepseekV4DSparkDraftModel(DraftVocabMappingMixin, PreTrainedModel):
                     and self.use_draft_vocab
                 ):
                     self.require_vocab_mapping()
-                    target_ids = torch.arange(
-                        self.draft_vocab_size, dtype=torch.long
-                    ) + self.d2t.cpu()
+                    target_ids = (
+                        torch.arange(self.draft_vocab_size, dtype=torch.long)
+                        + self.d2t.cpu()
+                    )
                     tensor = tensor.index_select(0, target_ids)
                 if tensor.shape != parameter.shape:
                     raise ValueError(

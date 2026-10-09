@@ -1,4 +1,5 @@
-from typing import Callable, Optional
+import copy
+from typing import Callable, List, Optional
 
 import torch
 from torch import nn
@@ -20,6 +21,7 @@ from typing_extensions import Tuple, Unpack
 
 from .dflash_kernels import DEFAULT_DFLASH_KERNELS, DFlashKernels
 from .flex_attention_backend import flex_attention_backend
+from .qwen_moe import QwenSparseMoE, moe_enabled
 from .registry import register_draft
 from .vocab_mixin import DraftVocabMappingMixin
 
@@ -72,12 +74,53 @@ def resolve_dflash_attention_layout(
 
 
 def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+    rotary_dim = cos.shape[-1]
+    if rotary_dim < q.shape[-1]:
+        # Partial rotary: only the leading rotary_dim channels of each head turn.
+        q_rot, k_rot = apply_rotary_pos_emb(
+            q[..., :rotary_dim],
+            k[..., :rotary_dim],
+            cos,
+            sin,
+            position_ids,
+            unsqueeze_dim,
+        )
+        return (
+            torch.cat([q_rot, q[..., rotary_dim:]], dim=-1),
+            torch.cat([k_rot, k[..., rotary_dim:]], dim=-1),
+        )
     cos = cos.unsqueeze(unsqueeze_dim)
     sin = sin.unsqueeze(unsqueeze_dim)
     q_len = q.size(-2)
     q_embed = (q * cos[..., -q_len:, :]) + (rotate_half(q) * sin[..., -q_len:, :])
     k_embed = (k * cos) + (rotate_half(k) * sin)
     return q_embed, k_embed
+
+
+def rotary_config(config: Qwen3Config) -> Qwen3Config:
+    """The config the rotary embedding is built from.
+
+    Qwen3's rotary embedding spans the whole head. A draft that mirrors a
+    partial-rotary target (Qwen3.8-Flash-Next turns 64 of 256 channels) sets
+    ``partial_rotary_factor``; its embedding is then built for the rotary
+    channels only, and ``apply_rotary_pos_emb`` leaves the rest untouched.
+    """
+
+    factor = float(getattr(config, "partial_rotary_factor", 1.0) or 1.0)
+    if factor == 1.0:
+        return config
+    head_dim = getattr(config, "head_dim", None) or (
+        config.hidden_size // config.num_attention_heads
+    )
+    rotary_dim = int(head_dim * factor)
+    if not 0 < rotary_dim <= head_dim or rotary_dim % 2:
+        raise ValueError(
+            f"partial_rotary_factor={factor} gives {rotary_dim} rotary channels "
+            f"of head_dim={head_dim}; it must be a positive even count"
+        )
+    rotary = copy.deepcopy(config)
+    rotary.head_dim = rotary_dim
+    return rotary
 
 
 def _prepare_dflash_eager_mask(
@@ -122,9 +165,13 @@ class Qwen3DFlashAttention(nn.Module):
                 config.attention_dropout == 0.0
             ), "DFlash FlexAttention requires attention_dropout=0.0"
         self.is_causal = False
+        # Gated attention (Qwen3-Next / Qwen3.8-Flash-Next): q_proj also emits a
+        # per-channel gate, interleaved per head as [query | gate], and the
+        # attention output is scaled by its sigmoid before o_proj.
+        self.output_gate = bool(getattr(config, "attn_output_gate", False))
         self.q_proj = nn.Linear(
             config.hidden_size,
-            config.num_attention_heads * self.head_dim,
+            config.num_attention_heads * self.head_dim * (2 if self.output_gate else 1),
             bias=config.attention_bias,
         )
         self.k_proj = nn.Linear(
@@ -163,7 +210,11 @@ class Qwen3DFlashAttention(nn.Module):
         bsz, q_len = hidden_states.shape[:-1]
         ctx_len = target_hidden.shape[1]
         q = self.q_proj(hidden_states)
-        q = q.view(bsz, q_len, -1, self.head_dim)
+        gate = None
+        if self.output_gate:
+            q, gate = q.view(bsz, q_len, -1, self.head_dim * 2).chunk(2, dim=-1)
+            gate = gate.reshape(bsz, q_len, -1)
+        q = q.reshape(bsz, q_len, -1, self.head_dim)
         q = self.q_norm(q).transpose(1, 2)
         k_ctx = self.k_proj(target_hidden)
         k_noise = self.k_proj(hidden_states)
@@ -222,6 +273,8 @@ class Qwen3DFlashAttention(nn.Module):
             if valid_queries is not None and attn_weights is not None:
                 attn_weights = attn_weights.masked_fill(~valid_queries, 0)
         attn_output = attn_output.reshape(bsz, q_len, -1)
+        if gate is not None:
+            attn_output = attn_output * torch.sigmoid(gate)
         attn_output = self.o_proj(attn_output)
         if valid_queries is not None:
             attn_output = attn_output.masked_fill(
@@ -245,7 +298,9 @@ class Qwen3DFlashDecoderLayer(GradientCheckpointingLayer):
             layer_idx=layer_idx,
             kernels=kernels,
         )
-        self.mlp = kernels.make_mlp(config)
+        self.mlp = (
+            QwenSparseMoE(config) if moe_enabled(config) else kernels.make_mlp(config)
+        )
         self.input_layernorm = kernels.make_rms_norm(
             config.hidden_size, config.rms_norm_eps
         )
@@ -382,7 +437,7 @@ class DFlashDraftModel(DraftVocabMappingMixin, Qwen3PreTrainedModel):
             build_target_layer_ids(config.num_target_layers, config.num_hidden_layers),
         )
         self.norm = kernels.make_rms_norm(config.hidden_size, config.rms_norm_eps)
-        self.rotary_emb = Qwen3RotaryEmbedding(config)
+        self.rotary_emb = Qwen3RotaryEmbedding(rotary_config(config))
         self.fc = nn.Linear(
             len(self.target_layer_ids) * config.hidden_size,
             config.hidden_size,
@@ -408,6 +463,47 @@ class DFlashDraftModel(DraftVocabMappingMixin, Qwen3PreTrainedModel):
 
     def _init_draft_head(self, config, dflash_config: dict) -> None:
         del config, dflash_config
+
+    def moe_blocks(self) -> List[QwenSparseMoE]:
+        mlps = (getattr(layer, "mlp", None) for layer in self.layers)
+        return [mlp for mlp in mlps if isinstance(mlp, QwenSparseMoE)]
+
+    def set_moe_balance_mask(self, mask: Optional[torch.Tensor]) -> None:
+        """Mark which tokens of the next forward count toward MoE balance.
+
+        ``mask`` is ``[batch, query_len]`` over the draft tokens (the noise
+        embedding), in the order the MoE layers flatten them; ``None`` counts
+        every token.
+        """
+
+        for block in self.moe_blocks():
+            block.balance_mask = mask
+
+    def pop_moe_aux_loss(self) -> Optional[torch.Tensor]:
+        """The router balance loss since the last call, averaged over MoE layers.
+
+        Each MoE forward records one term; a recomputed (checkpointed) forward
+        records another, which the next call discards with the rest. ``None``
+        when the drafter has no MoE layer or nothing was recorded.
+        """
+
+        blocks = self.moe_blocks()
+        losses = [loss for block in blocks for loss in block.pop_aux_losses()]
+        if not losses:
+            return None
+        return torch.stack(losses).sum() / len(blocks)
+
+    def moe_load_metrics(self) -> dict:
+        """Mean over MoE layers of the last forward's expert-load statistics."""
+
+        stats = [block.load_balance() for block in self.moe_blocks()]
+        stats = [entry for entry in stats if entry is not None]
+        if not stats:
+            return {}
+        return {
+            "moe_max_load_ratio": sum(entry[0] for entry in stats) / len(stats),
+            "moe_unused_expert_frac": sum(entry[1] for entry in stats) / len(stats),
+        }
 
     def apply_logits_head(
         self,

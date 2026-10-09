@@ -696,9 +696,7 @@ class ConfigSchemaTest(unittest.TestCase):
             "strategy": "dspark",
             "expert_parallel_size": 2,
         }
-        with self.assertRaisesRegex(
-            ValidationError, "DeepseekV4DSparkDraftModel"
-        ):
+        with self.assertRaisesRegex(ValidationError, "MoE"):
             Config.model_validate(dense_dspark)
 
         online = _online_payload("dspark")

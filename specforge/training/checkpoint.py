@@ -31,6 +31,47 @@ logger = logging.getLogger(__name__)
 
 STATE_FILE = "training_state.pt"
 
+# Routed-expert parameters of the expert-parallel drafters, keyed by
+# (layer, expert): each EP rank checkpoints only its own experts, and these are
+# the names consolidation unions back together.
+#   DeepSeek-V4 DSpark:   mtp.{L}.ffn.experts.{E}.w{1,2,3}.weight
+#   Qwen MoE DSpark:      layers.{L}.mlp.experts.{E}.{gate,up,down}_proj.weight
+_ROUTED_EXPERT_KEY = re.compile(
+    r"(?:^|\.)(?:mtp\.(\d+)\.ffn|layers\.(\d+)\.mlp)\.experts\.(\d+)\."
+    r"(w[123]\.weight|(?:gate|up|down)_proj\.weight)$"
+)
+_EXPERT_PARAMETERS = {
+    "ffn": {"w1.weight", "w2.weight", "w3.weight"},
+    "mlp": {"gate_proj.weight", "up_proj.weight", "down_proj.weight"},
+}
+
+
+def is_routed_expert_key(name: str) -> bool:
+    """Whether *name* is a rank-local routed-expert tensor of an EP drafter."""
+
+    return _ROUTED_EXPERT_KEY.search(name) is not None
+
+
+def expert_parallel_layout(draft_config) -> Dict[str, int]:
+    """The ``n_routed_experts`` / ``dspark_num_layers`` an EP checkpoint records.
+
+    The names are DeepSeek-V4's, kept so existing checkpoints stay readable; a
+    Qwen MoE drafter records ``num_experts`` and ``num_hidden_layers`` in them.
+    """
+
+    experts = getattr(draft_config, "n_routed_experts", None)
+    if experts is None:
+        experts = getattr(draft_config, "num_experts", None)
+    layers = getattr(draft_config, "dspark_num_layers", None)
+    if layers is None:
+        layers = getattr(draft_config, "num_hidden_layers", None)
+    if not experts or not layers:
+        raise ValueError(
+            "expert parallelism needs a draft config with routed experts "
+            "(n_routed_experts or num_experts) and a layer count"
+        )
+    return {"n_routed_experts": int(experts), "dspark_num_layers": int(layers)}
+
 
 def _load_rank_payload(path: str, map_location) -> Dict[str, Any]:
     """Read one rank checkpoint, paging in only what the caller asks for.
@@ -106,16 +147,17 @@ def consolidate_draft_state(
     if expected_experts is not None and expected_layers is not None:
         identities = set()
         expert_parameters: Dict[tuple[int, int], set[str]] = {}
-        pattern = re.compile(
-            r"(?:^|\.)mtp\.(\d+)\.ffn\.experts\.(\d+)\.(w[123]\.weight)$"
-        )
+        expected_parameters = None
         for name in merged:
-            match = pattern.search(name)
+            match = _ROUTED_EXPERT_KEY.search(name)
             if match is None:
                 continue
-            identity = (int(match.group(1)), int(match.group(2)))
+            family = "ffn" if match.group(1) is not None else "mlp"
+            expected_parameters = _EXPERT_PARAMETERS[family]
+            layer = match.group(1) if match.group(1) is not None else match.group(2)
+            identity = (int(layer), int(match.group(3)))
             identities.add(identity)
-            expert_parameters.setdefault(identity, set()).add(match.group(3))
+            expert_parameters.setdefault(identity, set()).add(match.group(4))
         expected_identities = {
             (layer, expert)
             for layer in range(int(expected_layers))
@@ -123,9 +165,9 @@ def consolidate_draft_state(
         }
         missing_identities = expected_identities - identities
         incomplete = {
-            identity: sorted({"w1.weight", "w2.weight", "w3.weight"} - keys)
+            identity: sorted(expected_parameters - keys)
             for identity, keys in expert_parameters.items()
-            if keys != {"w1.weight", "w2.weight", "w3.weight"}
+            if keys != expected_parameters
         }
         if missing_identities or incomplete:
             raise ValueError(

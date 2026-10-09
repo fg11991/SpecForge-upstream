@@ -265,10 +265,9 @@ class Trainer:
         }
         draft_config = getattr(model.draft_model, "config", None)
         if expert_parallel_size > 1:
-            standard_checkpoint_extra.update(
-                n_routed_experts=int(draft_config.n_routed_experts),
-                dspark_num_layers=int(draft_config.dspark_num_layers),
-            )
+            from specforge.training.checkpoint import expert_parallel_layout
+
+            standard_checkpoint_extra.update(expert_parallel_layout(draft_config))
         explicit_checkpoint_extra = dict(checkpoint_extra or {})
         duplicate_algorithm_keys = (
             algorithm_checkpoint_extra.keys() & explicit_checkpoint_extra.keys()
@@ -374,12 +373,8 @@ class Trainer:
             if expert_parallel_size > 1:
                 local_weights = state["backend"].get("draft_state_dict")
             if local_weights is None and expert_parallel_size > 1:
-                mp_size = (
-                    expert_parallel_size * sp_ulysses_size * sp_ring_size
-                )
-                leader_rank = (
-                    dist.get_rank() % mp_size if dist.is_initialized() else 0
-                )
+                mp_size = expert_parallel_size * sp_ulysses_size * sp_ring_size
+                leader_rank = dist.get_rank() % mp_size if dist.is_initialized() else 0
                 leader_path = os.path.join(
                     state["_checkpoint_dir"],
                     f"training_state_rank{leader_rank}.pt",

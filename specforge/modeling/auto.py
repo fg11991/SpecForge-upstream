@@ -33,9 +33,14 @@ class AutoDraftModel(AutoModelForCausalLMBase):
             A model instance.
         """
         _model_cls = cls._model_cls_from_config(config)
-        use_construction_dtype = (
-            torch_dtype is not None
-            and _model_cls.__name__ == "DeepseekV4DSparkDraftModel"
+        # Build the large MoE drafters directly in the requested dtype: built in
+        # fp32 and cast afterwards, the 13B Qwen3.8-Flash-Next 512-expert
+        # drafter peaks at twice its bf16 size before the cast. Dense drafters
+        # keep their fp32 construction, so their random initialization is
+        # unchanged bit for bit.
+        use_construction_dtype = torch_dtype is not None and (
+            _model_cls.__name__ == "DeepseekV4DSparkDraftModel"
+            or int(getattr(config, "num_experts", 0) or 0) > 0
         )
         previous_dtype = None
         if use_construction_dtype:

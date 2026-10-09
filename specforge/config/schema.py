@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from specforge.config.draft_config import is_deepseek_v4_dspark_draft_config
+from specforge.config.draft_config import is_expert_parallel_draft_config
 
 # SGLang reserves one generated-token slot plus five internal slots, and its
 # request validator rejects ``input_len >= context_len - 6``.  Accepting a
@@ -788,7 +788,8 @@ class Config(StrictConfigModel):
             if not source:
                 raise ValueError(
                     "training.expert_parallel_size>1 requires an explicit "
-                    "DeepseekV4DSparkDraftModel draft config"
+                    "MoE draft config (DeepseekV4DSparkDraftModel, or "
+                    "DSparkDraftModel with num_experts>0)"
                 )
             path = os.path.expanduser(source.removeprefix("file://"))
             if os.path.isdir(path):
@@ -796,18 +797,19 @@ class Config(StrictConfigModel):
             if not os.path.isfile(path):
                 raise ValueError(
                     "training.expert_parallel_size>1 requires a local draft "
-                    "config so DeepseekV4DSparkDraftModel can be validated"
+                    "config so its MoE layout can be validated"
                 )
             try:
                 with open(path, encoding="utf-8") as stream:
                     draft_payload = json.load(stream)
             except (OSError, json.JSONDecodeError) as exc:
                 raise ValueError(f"cannot read draft config {source!r}: {exc}") from exc
-            if not is_deepseek_v4_dspark_draft_config(draft_payload):
+            if not is_expert_parallel_draft_config(draft_payload):
                 raise ValueError(
-                    "training.expert_parallel_size>1 requires draft architecture "
-                    "DeepseekV4DSparkDraftModel or an official DeepseekV4ForCausalLM "
-                    "config with DSpark metadata"
+                    "training.expert_parallel_size>1 requires an MoE draft: "
+                    "DeepseekV4DSparkDraftModel, an official DeepseekV4ForCausalLM "
+                    "config with DSpark metadata, or DSparkDraftModel with "
+                    "num_experts>0"
                 )
 
         if mode == "online" and deployment != "disaggregated":

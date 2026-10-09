@@ -87,8 +87,8 @@ def create_dflash_sdpa_mask(
             context_lower_bound = context_limit - sliding_window
         else:
             # The current draft token occupies one slot in the window.
-            context_lower_bound = anchor_expanded + q_block_offsets - (
-                sliding_window - 1
+            context_lower_bound = (
+                anchor_expanded + q_block_offsets - (sliding_window - 1)
             )
         mask_context = mask_context & (kv_indices >= context_lower_bound)
 
@@ -137,9 +137,7 @@ def create_dflash_block_mask(
                 context_lower_bound = context_limit - sliding_window
             else:
                 # The current draft token occupies one slot in the window.
-                context_lower_bound = anchor_pos + q_block_offset - (
-                    sliding_window - 1
-                )
+                context_lower_bound = anchor_pos + q_block_offset - (sliding_window - 1)
             mask_context = mask_context & (kv_idx >= context_lower_bound)
 
         is_draft = kv_idx >= S
@@ -228,7 +226,9 @@ class OnlineDFlashModel(nn.Module):
         self._cached_seq_len: Optional[int] = None
         self._cached_bsz: Optional[int] = None
 
-    def _pruned_head_state(self, weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _pruned_head_state(
+        self, weight: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Return ``(head_weight[K, H], label_index[V])`` for the pruned vocab.
 
         Built on first use rather than in ``__init__``: the training model is
@@ -261,9 +261,7 @@ class OnlineDFlashModel(nn.Module):
         Unpruned runs call the head module itself, which keeps any head that is
         not a plain ``nn.Linear`` working. Only pruning needs the raw rows.
         """
-        prepare_hidden = getattr(
-            self.draft_model, "prepare_objective_hidden", None
-        )
+        prepare_hidden = getattr(self.draft_model, "prepare_objective_hidden", None)
         if prepare_hidden is not None:
             hidden_states = prepare_hidden(hidden_states)
         head = self.draft_lm_head if self.draft_lm_head is not None else self.lm_head
@@ -467,12 +465,29 @@ class OnlineDFlashModel(nn.Module):
                 ),
             }
 
-        output_hidden = self.draft_model(
-            position_ids=full_position_ids,
-            noise_embedding=noise_embedding,
-            target_hidden=hidden_states,
-            attention_mask=dflash_attn_mask,
-        )
+        pop_moe_aux_loss = getattr(self.draft_model, "pop_moe_aux_loss", None)
+        set_moe_balance_mask = getattr(self.draft_model, "set_moe_balance_mask", None)
+        if pop_moe_aux_loss is not None:
+            # Drop terms nobody consumed: a checkpointed recompute's from the
+            # last backward, or every term under a strategy that adds no
+            # balance loss. Each holds a graph, so they must not accumulate.
+            pop_moe_aux_loss()
+        if set_moe_balance_mask is not None:
+            # Padded blocks are excluded from the objective; keep them out of
+            # the router's balance term and load telemetry as well.
+            set_moe_balance_mask(
+                block_keep_mask.repeat_interleave(self.block_size, dim=1)
+            )
+        try:
+            output_hidden = self.draft_model(
+                position_ids=full_position_ids,
+                noise_embedding=noise_embedding,
+                target_hidden=hidden_states,
+                attention_mask=dflash_attn_mask,
+            )
+        finally:
+            if set_moe_balance_mask is not None:
+                set_moe_balance_mask(None)
         return anchor_positions, block_keep_mask, output_hidden
 
     def _dflash_objective_chunk_terms(
@@ -1183,9 +1198,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
             # The label index depends only on the vocab mapping, but the cache
             # is per head; ask the one the objective scores with.
             objective_head = (
-                self.draft_lm_head
-                if self.draft_lm_head is not None
-                else self.lm_head
+                self.draft_lm_head if self.draft_lm_head is not None else self.lm_head
             )
             label_index = self._pruned_head_state(objective_head.weight)[1]
             objective_target_ids = label_index[target_ids]
@@ -1256,9 +1269,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 data_group = None
             data_parallel_size = dist.get_world_size(group=data_group)
             if data_parallel_size > 1:
-                dist.all_reduce(
-                    global_loss_den, op=dist.ReduceOp.SUM, group=data_group
-                )
+                dist.all_reduce(global_loss_den, op=dist.ReduceOp.SUM, group=data_group)
         if float(global_loss_den) <= 0:
             raise ValueError("DSpark objective has no supervised target tokens")
 
@@ -1375,6 +1386,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
             )
         from specforge.training.step_profile import phase
 
+        pop_moe_aux_loss = getattr(self.draft_model, "pop_moe_aux_loss", None)
         with phase("draft_blocks"):
             anchor_positions, block_keep_mask, output_hidden = (
                 self._forward_draft_blocks(
@@ -1409,4 +1421,25 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 target_last_hidden_states=target_last_hidden_states,
             )
         accuracy = metrics.pop("accuracy")
+        if pop_moe_aux_loss is not None:
+            loss = self._add_moe_balance_loss(loss, pop_moe_aux_loss(), metrics)
         return loss, accuracy, metrics
+
+    def _add_moe_balance_loss(self, loss, aux_loss, metrics):
+        """Add an MoE drafter's router balance loss and its load telemetry."""
+
+        if aux_loss is None:
+            return loss
+        block = self.draft_model.moe_blocks()[0]
+        # Every EP rank computes the same balance loss on the same tokens, and
+        # both the router's gradient hook and the routed-input boundary sum over
+        # the EP group, so each rank backpropagates 1/ep_size of it. Draft-DP
+        # replicas see different tokens; DDP's mean over them is the intended
+        # mean of their losses.
+        loss = loss + block.aux_loss_coef * aux_loss / block.ep_size
+        one = aux_loss.new_ones(())
+        ratio_metrics = metrics.setdefault("ratio_metrics", {})
+        ratio_metrics["moe_aux_loss"] = (aux_loss.detach(), one)
+        for name, value in self.draft_model.moe_load_metrics().items():
+            ratio_metrics[name] = (one.new_tensor(value), one)
+        return loss

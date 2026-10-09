@@ -7,6 +7,23 @@ from collections.abc import Mapping
 from typing import Any
 
 
+def is_moe_dspark_draft_config(payload: Mapping[str, Any]) -> bool:
+    """Return whether *payload* is a ``DSparkDraftModel`` with a routed-expert FFN."""
+
+    architectures = payload.get("architectures") or []
+    return list(architectures) == ["DSparkDraftModel"] and (
+        int(payload.get("num_experts") or 0) > 0
+    )
+
+
+def is_expert_parallel_draft_config(payload: Mapping[str, Any]) -> bool:
+    """Return whether *payload* builds a drafter that supports expert parallelism."""
+
+    return is_deepseek_v4_dspark_draft_config(payload) or is_moe_dspark_draft_config(
+        payload
+    )
+
+
 def is_deepseek_v4_dspark_draft_config(payload: Mapping[str, Any]) -> bool:
     """Return whether *payload* can materialize the registered V4 DSpark draft."""
 
