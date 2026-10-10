@@ -95,6 +95,7 @@ from specforge.distributed import (
 )
 from specforge.offline_capture import OfflineSGLangCapture, load_offline_capture
 from specforge.utils import (
+    get_local_device,
     load_tokenizer,
     print_args_with_dots,
     print_with_rank,
@@ -248,6 +249,29 @@ def parse_args():
 
     inference_group = parser.add_argument_group("inference")
     inference_group.add_argument("--tp-size", type=int, default=1)
+    inference_group.add_argument(
+        "--target-backend",
+        choices=("sglang", "hf"),
+        default="sglang",
+        help=(
+            "Engine that runs the target. 'hf' runs the Transformers reference "
+            "model in one process across every visible accelerator (launch "
+            "with one process per node); it exists for targets with no local "
+            "serving engine, currently Qwen3.8-Flash-Next (qwen4_exp)."
+        ),
+    )
+    inference_group.add_argument(
+        "--hf-num-devices",
+        type=int,
+        default=None,
+        help="Accelerators the 'hf' backend spreads the layers over (default: all visible).",
+    )
+    inference_group.add_argument(
+        "--hf-attn-implementation",
+        choices=("sdpa", "eager"),
+        default="sdpa",
+        help="Transformers attention implementation for the 'hf' backend.",
+    )
     inference_group.add_argument("--batch-size", type=int, default=32)
 
     others_group = parser.add_argument_group("others")
@@ -937,6 +961,15 @@ def build_target_model(
     capture_method: str = "eagle3",
 ) -> OfflineSGLangCapture:
     """Build the local target used only by this preprocessing command."""
+    target_backend = getattr(args, "target_backend", "sglang")
+    if target_backend == "hf":
+        backend_kwargs = {
+            "backend": "hf",
+            "num_devices": getattr(args, "hf_num_devices", None),
+            "attn_implementation": getattr(args, "hf_attn_implementation", "sdpa"),
+        }
+    else:
+        backend_kwargs = _sglang_kwargs(args)
     target_model = load_offline_capture(
         args.target_model_path,
         torch_dtype=(
@@ -945,7 +978,7 @@ def build_target_model(
             else model_config.torch_dtype
         ),
         trust_remote_code=args.trust_remote_code,
-        **_sglang_kwargs(args),
+        **backend_kwargs,
     )
     target_model.set_capture_layers(
         capture_layers,
@@ -1213,6 +1246,7 @@ class HiddenStatesGenerator:
         tp_group_ranks = dist.get_process_group_ranks(tp_group)
         tp_rank_0_global = tp_group_ranks[0]
         global_idx = start_idx
+        device = get_local_device()
 
         progress_bar = tqdm(
             data_loader,
@@ -1236,11 +1270,11 @@ class HiddenStatesGenerator:
                     output_path, current_batch_indices
                 )
                 exists_tensor = torch.tensor(
-                    exists_list, dtype=torch.bool, device="cuda"
+                    exists_list, dtype=torch.bool, device=device
                 )
             else:
                 exists_tensor = torch.tensor(
-                    [False] * batch_size, dtype=torch.bool, device="cuda"
+                    [False] * batch_size, dtype=torch.bool, device=device
                 )
             dist.broadcast(exists_tensor, src=tp_rank_0_global, group=tp_group)
 
@@ -1277,7 +1311,7 @@ class HiddenStatesGenerator:
                 continue
 
             filtered_batch_gpu = {
-                k: v.cuda(non_blocking=True) for k, v in filtered_batch.items()
+                k: v.to(device, non_blocking=True) for k, v in filtered_batch.items()
             }
             captured = self.model.capture(
                 **filtered_batch_gpu,
@@ -1338,7 +1372,9 @@ class HiddenStatesGenerator:
             del aux_hidden_states_list, last_hidden_states_list, filtered_batch
 
             if batch_idx % 5 == 0:  # Make GC and cache clearing more frequent
-                torch.cuda.empty_cache()
+                accelerator = getattr(torch, device.type, None)
+                if hasattr(accelerator, "empty_cache"):
+                    accelerator.empty_cache()
                 gc.collect()
 
             if self.show_progress:
@@ -1390,6 +1426,11 @@ def main():
         if args.filter_candidate_samples < args.num_samples:
             raise ValueError("--filter-candidate-samples must be >= --num-samples")
 
+    if args.target_backend == "hf" and args.tp_size != 1:
+        raise ValueError(
+            "--target-backend hf runs the whole target in one process; use "
+            "--tp-size 1 and one process per node"
+        )
     # Initialize distributed environment (TP + DP)
     init_distributed(timeout=args.dist_timeout, tp_size=args.tp_size)
     print_args_with_dots(args)

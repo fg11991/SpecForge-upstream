@@ -139,6 +139,8 @@ torchrun --standalone --nproc_per_node=8 \
 | 参数 | 说明 |
 | --- | --- |
 | `--tp-size` | 目标模型的 TP。通常 = `--nproc_per_node`。 |
+| `--target-backend` | 默认 `sglang`。`hf` 用 Transformers 参考实现跑目标，见下面"`hf` 后端"。 |
+| `--hf-num-devices` / `--hf-attn-implementation` | 只对 `hf` 后端生效：把层摊到几张卡（默认全部可见卡）、注意力实现（默认 `sdpa`）。 |
 | `--batch-size` | 一批几条。注意 batch > 1 时会保留 collator 的 padding，磁盘占用按批内最长样本算。 |
 | `--cache-dir` | datasets 的缓存目录，指到数据盘上，别让它写 home 分区。 |
 | `--file-group-size` | 每个子目录放几个文件，默认 2000，目录名形如 `rows_0-2000/`。 |
@@ -156,6 +158,26 @@ torchrun --standalone --nproc_per_node=8 \
 | `--sglang-quantization` | checkpoint 里没有 `quantization_config` 时必填，昇腾 W8A8 写 `modelslim`。 |
 | `--sglang-disable-radix-cache` | 关前缀缓存。ROCm 上的混合线性注意力/Mamba 目标必须关。 |
 | `--sglang-ep-size` / `--sglang-enable-dp-attention` / ... | 透传给 SGLang 的并行开关。 |
+
+**`hf` 后端（Qwen3.8-Flash-Next）**
+
+Flash-Next（`qwen4_exp`）在昇腾上没有 SGLang 实现，vLLM-Ascend 也只在 A3 上跑，
+所以在 A2 上用 Transformers 的参考模型抓。要点：
+
+- **单进程驱动整机**：`torchrun --nproc_per_node 1`，`--tp-size 1`。这个进程把连续的
+  decoder 层平均摊到所有可见卡上，一次只有一张卡在算（流水线不重叠），慢是预期内的。
+- **n-gram 表放在主机内存**：约 95 GiB，比一张卡还大，只做查表，所以留在 CPU 上查。
+  加载时整个 BF16 模型先进主机内存再搬卡，**主机内存要 ≥ 约 400 GiB**。
+- **环境**：需要 `transformers>=5.16.1`（本地验证用的是 5.19.0）。训练环境不受影响，
+  训练读目标 config 有原始 `config.json` 兜底。
+- **抓取点**：DSpark 的 tap `i` 存的是 `layers[i+1].attn_hyper_connection(streams)[0]`，
+  即第 `i+1` 层自己从 4 路残差里读出来的那个 2560 维向量（"读门折叠"）。vLLM-Ascend 侧
+  必须同样取法，见 `my_docs/2026-10-08_Qwen3.8-Flash-Next_vllm-ascend_DSpark适配_prompt.md`。
+- **两处提速**：QSA indexer 原版是逐 query 的 Python 循环，换成了向量化实现；路由专家
+  原版每个专家一次 host 同步，换成了排序后一次读回。和原实现对拍过：indexer 选出的
+  mask 逐位相同，专家输出差在 1e-6 以内（`tests/test_offline_capture/test_hf_qwen4_exp.py`，
+  CPU 上测的；NPU 上还没跑过）。
+- 每行单独跑、不 padding，`--batch-size` 给 1 即可。启动时会打印每张卡分到多少 GiB。
 
 ### 1.4 输出目录
 
