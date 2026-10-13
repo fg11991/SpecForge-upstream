@@ -251,13 +251,15 @@ def parse_args():
     inference_group.add_argument("--tp-size", type=int, default=1)
     inference_group.add_argument(
         "--target-backend",
-        choices=("sglang", "hf"),
+        choices=("sglang", "hf", "vllm"),
         default="sglang",
         help=(
             "Engine that runs the target. 'hf' runs the Transformers reference "
             "model in one process across every visible accelerator (launch "
             "with one process per node); it exists for targets with no local "
-            "serving engine, currently Qwen3.8-Flash-Next (qwen4_exp)."
+            "serving engine, currently Qwen3.8-Flash-Next (qwen4_exp). 'vllm' "
+            "asks a running vLLM / vLLM-Ascend server started with the "
+            "extract_hidden_states method and ExampleHiddenStatesConnector."
         ),
     )
     inference_group.add_argument(
@@ -271,6 +273,44 @@ def parse_args():
         choices=("sdpa", "eager"),
         default="sdpa",
         help="Transformers attention implementation for the 'hf' backend.",
+    )
+    inference_group.add_argument(
+        "--vllm-url",
+        default="http://127.0.0.1:9811",
+        help="Base URL of the 'vllm' backend's server.",
+    )
+    inference_group.add_argument(
+        "--vllm-served-model-name",
+        default=None,
+        help="The server's --served-model-name (default: --target-model-path).",
+    )
+    inference_group.add_argument(
+        "--vllm-concurrency",
+        type=int,
+        default=4,
+        help=(
+            "Requests in flight for the 'vllm' backend; keep it at or below the "
+            "server's --max-num-seqs and use it as --batch-size."
+        ),
+    )
+    inference_group.add_argument(
+        "--vllm-timeout",
+        type=float,
+        default=600.0,
+        help="Seconds to wait for one 'vllm' capture request.",
+    )
+    inference_group.add_argument(
+        "--vllm-path-map",
+        default=None,
+        help=(
+            "SERVER_PREFIX=LOCAL_PREFIX when the server writes its capture files "
+            "under a path this process sees elsewhere (another container)."
+        ),
+    )
+    inference_group.add_argument(
+        "--vllm-keep-captures",
+        action="store_true",
+        help="Keep the server's capture files after converting them (debugging).",
     )
     inference_group.add_argument("--batch-size", type=int, default=32)
 
@@ -968,6 +1008,16 @@ def build_target_model(
             "num_devices": getattr(args, "hf_num_devices", None),
             "attn_implementation": getattr(args, "hf_attn_implementation", "sdpa"),
         }
+    elif target_backend == "vllm":
+        backend_kwargs = {
+            "backend": "vllm",
+            "url": args.vllm_url,
+            "served_model_name": args.vllm_served_model_name,
+            "concurrency": args.vllm_concurrency,
+            "timeout": args.vllm_timeout,
+            "keep_captures": args.vllm_keep_captures,
+            "path_map": args.vllm_path_map,
+        }
     else:
         backend_kwargs = _sglang_kwargs(args)
     target_model = load_offline_capture(
@@ -1338,6 +1388,19 @@ class HiddenStatesGenerator:
                     )
                 ):
 
+                    row_input_ids = filtered_batch["input_ids"][i]
+                    row_loss_mask = filtered_batch["loss_mask"][i]
+                    if getattr(self.model, "unpadded_rows", False):
+                        # The backend captured only the real tokens: save the
+                        # record at that length, not the batch's padded one.
+                        length = int(filtered_batch["attention_mask"][i].sum())
+                        row_input_ids = row_input_ids[:length]
+                        row_loss_mask = row_loss_mask[:length]
+                        if aux_hidden_states is not None:
+                            aux_hidden_states = aux_hidden_states[:length]
+                        if last_hidden_states is not None:
+                            last_hidden_states = last_hidden_states[:length]
+
                     # Process ONE sample at a time to minimize CPU RAM footprint
                     # 1. Transfer only the required slice for one sample to CPU
                     aux_hidden_states = (
@@ -1352,8 +1415,8 @@ class HiddenStatesGenerator:
                     )
                     record = self.capture_layout.materialize(
                         {
-                            "input_ids": filtered_batch["input_ids"][i].clone(),
-                            "loss_mask": filtered_batch["loss_mask"][i].clone(),
+                            "input_ids": row_input_ids.clone(),
+                            "loss_mask": row_loss_mask.clone(),
                             "aux_hidden_states": aux_hidden_states,
                             "last_hidden_states": last_hidden_states,
                         }
@@ -1430,6 +1493,11 @@ def main():
         raise ValueError(
             "--target-backend hf runs the whole target in one process; use "
             "--tp-size 1 and one process per node"
+        )
+    if args.target_backend == "vllm" and args.tp_size != 1:
+        raise ValueError(
+            "--target-backend vllm only sends requests; the server owns the "
+            "parallelism, so use --tp-size 1"
         )
     # Initialize distributed environment (TP + DP)
     init_distributed(timeout=args.dist_timeout, tp_size=args.tp_size)

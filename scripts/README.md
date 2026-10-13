@@ -139,8 +139,9 @@ torchrun --standalone --nproc_per_node=8 \
 | 参数 | 说明 |
 | --- | --- |
 | `--tp-size` | 目标模型的 TP。通常 = `--nproc_per_node`。 |
-| `--target-backend` | 默认 `sglang`。`hf` 用 Transformers 参考实现跑目标，见下面"`hf` 后端"。 |
+| `--target-backend` | 默认 `sglang`。`hf` 用 Transformers 参考实现跑目标，`vllm` 向已经在跑的 vLLM 抓取服务要 hidden，见下面"`hf` 后端"、"`vllm` 后端"。 |
 | `--hf-num-devices` / `--hf-attn-implementation` | 只对 `hf` 后端生效：把层摊到几张卡（默认全部可见卡）、注意力实现（默认 `sdpa`）。 |
+| `--vllm-url` / `--vllm-served-model-name` / `--vllm-concurrency` / `--vllm-timeout` / `--vllm-path-map` / `--vllm-keep-captures` | 只对 `vllm` 后端生效，见下面"`vllm` 后端"。 |
 | `--batch-size` | 一批几条。注意 batch > 1 时会保留 collator 的 padding，磁盘占用按批内最长样本算。 |
 | `--cache-dir` | datasets 的缓存目录，指到数据盘上，别让它写 home 分区。 |
 | `--file-group-size` | 每个子目录放几个文件，默认 2000，目录名形如 `rows_0-2000/`。 |
@@ -178,6 +179,27 @@ Flash-Next（`qwen4_exp`）在昇腾上没有 SGLang 实现，vLLM-Ascend 也只
   mask 逐位相同，专家输出差在 1e-6 以内（`tests/test_offline_capture/test_hf_qwen4_exp.py`，
   CPU 上测的；NPU 上还没跑过）。
 - 每行单独跑、不 padding，`--batch-size` 给 1 即可。启动时会打印每张卡分到多少 GiB。
+
+**`vllm` 后端（向已经在跑的 vLLM / vLLM-Ascend 抓取服务要 hidden）**
+
+服务端用 vLLM 的 `extract_hidden_states` 方法加 `ExampleHiddenStatesConnector` 启动，每个
+`max_tokens=1` 的请求就是一次 prefill，connector 把这条 prompt 的 hidden 写成
+`{shared_storage_path}/{req_id}.safetensors`（`hidden_states [T, K, H]`、`token_ids [T]`）。本后端只发请求、读文件，
+不加载模型，数据渲染、loss_mask、目录结构、断点续跑都和其他后端一样。要点：
+
+- **服务端的层号必须是** `[i + 1 for i in target_layer_ids] + [num_hidden_layers]`：vLLM 的 aux id 是"第 k 层的输入"，
+  SpecForge 的 id 是"第 i 层的输出"，差 1；最后一个是 `lm_head` 读的那个状态。Flash-Next 是 `[4,16,24,36,44,48]`。
+  启动时会打印这一行，服务返回的层数不对会直接报错并提示正确的值。
+- **请求直接发 token id**，不让服务端渲染模板；返回的 `prompt_token_ids`、文件里的 `token_ids` 都和发出去的逐位比对，
+  另查 T、NaN/Inf。前 K-1 个槽按升序拼成 `hidden_states [1, T, (K-1)·H]`，最后一个槽是
+  `target_last_hidden_states [1, T, H]`。**不会**把 `[T, K, H]` 原样落盘（训练读取端会把 4 维 hidden 静默按流平均）。
+- 每行只发真实 token，落盘时按 attention_mask 截到真实长度，所以 `--batch-size` 可以大于 1，**设成和
+  `--vllm-concurrency` 一样**（不超过服务端的 `--max-num-seqs`），一个 batch 的行并发请求。
+- `--max-length` 要小于服务端的 `--max-model-len`（prompt 加 1 个输出 token）。
+- 不占卡：用 `SPECFORGE_DEVICE=cpu`、`--tp-size 1`、`torchrun --nproc_per_node 1` 跑。读目标 `config.json` 需要认识
+  `qwen4_exp` 的 transformers（≥5.16.1）。
+- 本进程要能读到服务写的文件。服务在另一个容器、挂载路径不同时，用 `--vllm-path-map 服务端前缀=本地前缀`。
+  读文件时对 `<file>.lock` 取共享 flock，等 connector 写完再读，不轮询；读完删掉（`--vllm-keep-captures` 保留，排查用）。
 
 ### 1.4 输出目录
 
