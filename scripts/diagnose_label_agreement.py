@@ -18,25 +18,42 @@ it), and by the label's offset inside its assistant turn, which is the
 generation position an eval run sees. Per-sample length, multi-turn share,
 anchor coverage and a repetition-loop flag are reported alongside.
 
+Records are read and pre-processed in DataLoader worker processes; the main
+process only runs the lm_head on the device and accumulates vectorized counts.
+
   python scripts/diagnose_label_agreement.py \\
       --features /path/to/hidden_states --target /path/to/Qwen3.8-27B \\
-      --num-samples 2000 --output agreement.json
+      --num-samples 2000 --workers 16 --output agreement.json
 """
 
 import argparse
-import glob
 import gzip
 import io
 import json
 import os
 import random
-from collections import defaultdict
+import time
 
+import numpy as np
 import torch
 from safetensors import safe_open
 from transformers import AutoTokenizer
 
 BUCKETS = (0, 512, 1024, 2048, 4096, 8192, 16384, 32768)
+BUCKET_NAMES = [f"{lo}-{hi}" for lo, hi in zip(BUCKETS, BUCKETS[1:])] + [
+    f"{BUCKETS[-1]}+"
+]
+KINDS = ("cot", "nocot")
+REGIONS = ("reasoning", "content")
+STAT_KEYS = (
+    "sequence_tokens",
+    "supervised_tokens",
+    "reasoning_tokens",
+    "content_tokens",
+    "turns",
+    "anchor_coverage",
+    "loop_fraction",
+)
 
 
 def parse_args():
@@ -53,7 +70,8 @@ def parse_args():
     )
     parser.add_argument("--num-anchors", type=int, default=512)
     parser.add_argument("--loop-ngram", type=int, default=32)
-    parser.add_argument("--chunk", type=int, default=128)
+    parser.add_argument("--chunk", type=int, default=512, help="labels per lm_head matmul")
+    parser.add_argument("--workers", type=int, default=8, help="record loader processes")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--examples", type=int, default=20, help="mismatches to print")
     parser.add_argument("--seed", type=int, default=0)
@@ -95,44 +113,126 @@ def load_record(path):
 
 
 def list_records(features):
-    paths = glob.glob(os.path.join(features, "**", "data_*.ckpt"), recursive=True)
-    paths += glob.glob(os.path.join(features, "**", "data_*.ckpt.gz"), recursive=True)
+    paths = []
+    for root, _, files in os.walk(features):
+        for name in files:
+            if name.startswith("data_") and name.endswith((".ckpt", ".ckpt.gz")):
+                paths.append(os.path.join(root, name))
     return sorted(paths)
 
 
 def supervised_runs(mask):
     """Contiguous supervised spans, i.e. one per assistant turn."""
-    runs, start = [], None
-    for i, m in enumerate(mask):
-        if m and start is None:
-            start = i
-        elif not m and start is not None:
-            runs.append((start, i))
-            start = None
-    if start is not None:
-        runs.append((start, len(mask)))
-    return runs
-
-
-def bucket_of(offset):
-    for lo, hi in zip(BUCKETS, BUCKETS[1:]):
-        if offset < hi:
-            return f"{lo}-{hi}"
-    return f"{BUCKETS[-1]}+"
+    edges = np.diff(np.concatenate(([0], mask.astype(np.int8), [0])))
+    return list(zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)))
 
 
 def loop_fraction(ids, n):
     """Share of positions whose n-gram already occurred earlier in ``ids``."""
     if len(ids) <= n:
         return 0.0
+    raw = np.ascontiguousarray(ids, dtype=np.int64)
+    width = n * raw.itemsize
+    data = raw.tobytes()
     seen, repeated = set(), 0
-    for i in range(len(ids) - n + 1):
-        gram = tuple(ids[i : i + n])
+    for i in range(len(raw) - n + 1):
+        gram = data[i * raw.itemsize : i * raw.itemsize + width]
         if gram in seen:
             repeated += 1
         else:
             seen.add(gram)
-    return repeated / (len(ids) - n + 1)
+    return repeated / (len(raw) - n + 1)
+
+
+class RecordDataset(torch.utils.data.Dataset):
+    """Loads one record and prepares everything except the lm_head matmul."""
+
+    def __init__(self, paths, args, think_end):
+        self.paths = paths
+        self.args = args
+        self.think_end = think_end
+        self.tokenizer = None
+
+    def __len__(self):
+        return len(self.paths)
+
+    def __getitem__(self, index):
+        path = self.paths[index]
+        if self.tokenizer is None:
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                self.args.target, trust_remote_code=True
+            )
+        raw = load_record(path)
+        ids = raw["input_ids"].reshape(-1).numpy().astype(np.int64)
+        mask = (raw["loss_mask"].reshape(-1) > 0.5).numpy()
+        last = raw["target_last_hidden_states"]
+        last = last.reshape(-1, last.shape[-1])
+        if last.shape[0] != len(ids):
+            return {"path": path, "skip": f"{last.shape[0]} states for {len(ids)} ids"}
+
+        runs = supervised_runs(mask)
+        positions, regions, offsets, reasoning_parts = [], [], [], []
+        is_cot = False
+        reasoning_len = content_len = 0
+        for start, end in runs:
+            turn = ids[start:end]
+            hits = np.flatnonzero(turn == self.think_end)
+            split = int(hits[0]) if len(hits) else len(turn)
+            # A leading slice is enough to tell real reasoning from the "\n" an
+            # empty <think></think> shell leaves before </think>.
+            if self.tokenizer.decode(turn[: min(split, 16)].tolist()).strip():
+                is_cot = True
+            reasoning_parts.append(turn[:split])
+            reasoning_len += split
+            content_len += len(turn) - split
+            offset = np.arange(len(turn))
+            positions.append(start + offset)
+            regions.append((offset > split).astype(np.int64))
+            offsets.append(offset)
+        if not runs:
+            return {"path": path, "skip": "no supervised tokens"}
+        positions = np.concatenate(positions)
+        regions = np.concatenate(regions)
+        offsets = np.concatenate(offsets)
+        keep = positions > 0
+        positions, regions, offsets = positions[keep], regions[keep], offsets[keep]
+        if len(positions) == 0:
+            return {"path": path, "skip": "no scorable labels"}
+
+        rng = np.random.default_rng((self.args.seed, index))
+        limit = self.args.positions_per_sample
+        if limit and len(positions) > limit:
+            pick = np.sort(rng.choice(len(positions), limit, replace=False))
+            positions, regions, offsets = positions[pick], regions[pick], offsets[pick]
+
+        valid = int((mask[:-1] & mask[1:]).sum())
+        stats = {
+            "sequence_tokens": len(ids),
+            "supervised_tokens": int(mask.sum()),
+            "reasoning_tokens": reasoning_len,
+            "content_tokens": content_len,
+            "turns": len(runs),
+            "anchor_coverage": min(self.args.num_anchors, valid) / max(valid, 1),
+            "loop_fraction": loop_fraction(
+                np.concatenate(reasoning_parts), self.args.loop_ngram
+            ),
+        }
+        return {
+            "path": path,
+            "kind": 0 if is_cot else 1,
+            "ids": ids,
+            "positions": positions,
+            "regions": regions,
+            "buckets": np.searchsorted(BUCKETS, offsets, side="right") - 1,
+            "offsets": offsets,
+            "labels": ids[positions],
+            "hidden": last[torch.from_numpy(positions - 1)].clone(),
+            "stats": stats,
+        }
+
+
+def identity(item):
+    return item
 
 
 def describe(values):
@@ -152,129 +252,120 @@ def describe(values):
 def main():
     args = parse_args()
     random.seed(args.seed)
-    device = pick_device(args.device)
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     tokenizer = AutoTokenizer.from_pretrained(args.target, trust_remote_code=True)
     think_end = tokenizer.convert_tokens_to_ids("</think>")
-    lm_head = load_lm_head(args.target, args.lm_head_key).to(device)
-    print(f"device={device} lm_head={tuple(lm_head.shape)} {lm_head.dtype}")
 
     paths = list_records(args.features)
     if not paths:
         raise SystemExit(f"no data_*.ckpt under {args.features}")
     if args.num_samples and len(paths) > args.num_samples:
         paths = random.sample(paths, args.num_samples)
-    print(f"scoring {len(paths)} records")
+    print(f"scoring {len(paths)} records with {args.workers} loader workers")
 
-    # (type, region, bucket) -> [n, agree, sum p_top1, sum p_label]
-    cells = defaultdict(lambda: [0, 0, 0.0, 0.0])
-    sample_stats = defaultdict(lambda: defaultdict(list))
-    examples = []
-    mismatches = 0
+    loader = torch.utils.data.DataLoader(
+        RecordDataset(paths, args, think_end),
+        batch_size=None,
+        num_workers=args.workers,
+        collate_fn=identity,
+        prefetch_factor=4 if args.workers > 0 else None,
+    )
+    # Fork the loader workers before the device runtime comes up.
+    records = iter(loader)
 
-    for done, path in enumerate(paths, 1):
-        raw = load_record(path)
-        ids = raw["input_ids"].reshape(-1).tolist()
-        mask = (raw["loss_mask"].reshape(-1) > 0.5).tolist()
-        last = raw["target_last_hidden_states"]
-        last = last.reshape(-1, last.shape[-1])
-        if last.shape[0] != len(ids):
-            print(f"skip {path}: {last.shape[0]} states for {len(ids)} ids")
-            continue
+    device = pick_device(args.device)
+    lm_head = load_lm_head(args.target, args.lm_head_key).to(device)
+    print(f"device={device} lm_head={tuple(lm_head.shape)} {lm_head.dtype}")
 
-        runs = supervised_runs(mask)
-        labels = []  # (position, region, offset in turn)
-        is_cot = False
-        reasoning_ids, reasoning_len, content_len = [], 0, 0
-        for start, end in runs:
-            turn = ids[start:end]
-            split = turn.index(think_end) if think_end in turn else len(turn)
-            if tokenizer.decode(turn[:split]).strip():
-                is_cot = True
-            reasoning_ids.extend(turn[:split])
-            reasoning_len += split
-            content_len += len(turn) - split
-            for offset in range(len(turn)):
-                if start + offset == 0:
+    shape = (len(KINDS), len(REGIONS), len(BUCKET_NAMES))
+    count = np.zeros(shape, dtype=np.int64)
+    agree_sum = np.zeros(shape, dtype=np.int64)
+    top_sum = np.zeros(shape)
+    label_sum = np.zeros(shape)
+    sample_stats = {kind: {key: [] for key in STAT_KEYS + ("sample_agreement",)} for kind in KINDS}
+    examples, mismatches = [], 0
+    started = time.time()
+
+    with torch.inference_mode():
+        for done, item in enumerate(records, 1):
+            if "skip" in item:
+                print(f"skip {item['path']}: {item['skip']}")
+                continue
+            hidden = item["hidden"].to(device=device, dtype=lm_head.dtype, non_blocking=True)
+            labels = torch.from_numpy(item["labels"]).to(device)
+            tops, top_ids, label_ps = [], [], []
+            for lo in range(0, len(labels), args.chunk):
+                probs = torch.softmax(
+                    torch.nn.functional.linear(hidden[lo : lo + args.chunk], lm_head).float(),
+                    dim=-1,
+                )
+                top_p, top_id = probs.max(dim=-1)
+                tops.append(top_p)
+                top_ids.append(top_id)
+                label_ps.append(probs.gather(1, labels[lo : lo + args.chunk, None]).squeeze(1))
+            # One device-to-host copy per record.
+            top_p = torch.cat(tops).cpu().numpy()
+            top_id = torch.cat(top_ids).cpu().numpy()
+            label_p = torch.cat(label_ps).cpu().numpy()
+            agree = top_id == item["labels"]
+
+            kind = item["kind"]
+            cell = (np.full(len(agree), kind), item["regions"], item["buckets"])
+            np.add.at(count, cell, 1)
+            np.add.at(agree_sum, cell, agree.astype(np.int64))
+            np.add.at(top_sum, cell, top_p)
+            np.add.at(label_sum, cell, label_p)
+
+            stats = sample_stats[KINDS[kind]]
+            for key in STAT_KEYS:
+                stats[key].append(item["stats"][key])
+            stats["sample_agreement"].append(float(agree.mean()))
+
+            # Reservoir sample, so the examples span every file scored.
+            for k in np.flatnonzero(~agree):
+                mismatches += 1
+                slot = len(examples) if len(examples) < args.examples else random.randrange(mismatches)
+                if slot >= args.examples:
                     continue
-                region = "reasoning" if offset <= split else "content"
-                labels.append((start + offset, region, offset))
-        if not labels:
-            continue
-        kind = "cot" if is_cot else "nocot"
-
-        valid = sum(1 for i in range(len(mask) - 1) if mask[i] and mask[i + 1])
-        stats = sample_stats[kind]
-        stats["supervised_tokens"].append(sum(mask))
-        stats["sequence_tokens"].append(len(ids))
-        stats["reasoning_tokens"].append(reasoning_len)
-        stats["content_tokens"].append(content_len)
-        stats["turns"].append(len(runs))
-        stats["anchor_coverage"].append(min(args.num_anchors, valid) / max(valid, 1))
-        stats["loop_fraction"].append(loop_fraction(reasoning_ids, args.loop_ngram))
-
-        if args.positions_per_sample and len(labels) > args.positions_per_sample:
-            labels = random.sample(labels, args.positions_per_sample)
-        positions = torch.tensor([p for p, _, _ in labels])
-        targets = torch.tensor([ids[p] for p, _, _ in labels], device=device)
-        agree_count = 0
-        for lo in range(0, len(labels), args.chunk):
-            hi = min(lo + args.chunk, len(labels))
-            hidden = last[positions[lo:hi] - 1].to(device=device, dtype=lm_head.dtype)
-            logits = torch.nn.functional.linear(hidden, lm_head).float()
-            probs = torch.softmax(logits, dim=-1)
-            top_p, top_id = probs.max(dim=-1)
-            label_p = probs.gather(1, targets[lo:hi, None]).squeeze(1)
-            agree = (top_id == targets[lo:hi]).tolist()
-            agree_count += sum(agree)
-            for k, ok in enumerate(agree):
-                pos, region, offset = labels[lo + k]
-                cell = cells[(kind, region, bucket_of(offset))]
-                cell[0] += 1
-                cell[1] += ok
-                cell[2] += float(top_p[k])
-                cell[3] += float(label_p[k])
-                if not ok:
-                    # Reservoir sample, so the examples span every file scored.
-                    mismatches += 1
-                    slot = len(examples) if len(examples) < args.examples else random.randrange(mismatches)
-                    if slot >= args.examples:
-                        continue
-                    example = (
-                        {
-                            "file": path,
-                            "type": kind,
-                            "region": region,
-                            "offset": offset,
-                            "context": tokenizer.decode(ids[max(0, pos - 24) : pos]),
-                            "label": tokenizer.decode([ids[pos]]),
-                            "target_top1": tokenizer.decode([int(top_id[k])]),
-                            "p_label": round(float(label_p[k]), 4),
-                            "p_top1": round(float(top_p[k]), 4),
-                        }
-                    )
-                    if slot == len(examples):
-                        examples.append(example)
-                    else:
-                        examples[slot] = example
-        stats["sample_agreement"].append(agree_count / len(labels))
-        if done % 100 == 0:
-            print(f"  {done}/{len(paths)}")
+                pos = int(item["positions"][k])
+                ids = item["ids"]
+                example = {
+                    "file": item["path"],
+                    "type": KINDS[kind],
+                    "region": REGIONS[item["regions"][k]],
+                    "offset": int(item["offsets"][k]),
+                    "context": tokenizer.decode(ids[max(0, pos - 24) : pos].tolist()),
+                    "label": tokenizer.decode([int(ids[pos])]),
+                    "target_top1": tokenizer.decode([int(top_id[k])]),
+                    "p_label": round(float(label_p[k]), 4),
+                    "p_top1": round(float(top_p[k]), 4),
+                }
+                if slot == len(examples):
+                    examples.append(example)
+                else:
+                    examples[slot] = example
+            if done % 100 == 0:
+                rate = done / (time.time() - started)
+                print(f"  {done}/{len(paths)}  {rate:.1f} records/s")
 
     rows = []
-    for (kind, region, bucket), (n, agree, top_sum, label_sum) in sorted(
-        cells.items(), key=lambda kv: (kv[0][0], kv[0][1], int(kv[0][2].split("-")[0].rstrip("+")))
-    ):
-        rows.append(
-            {
-                "type": kind,
-                "region": region,
-                "offset": bucket,
-                "labels": n,
-                "agreement": agree / n,
-                "mean_p_top1": top_sum / n,
-                "mean_p_label": label_sum / n,
-            }
-        )
+    for k, kind in enumerate(KINDS):
+        for r, region in enumerate(REGIONS):
+            for b, bucket in enumerate(BUCKET_NAMES):
+                n = int(count[k, r, b])
+                if n == 0:
+                    continue
+                rows.append(
+                    {
+                        "type": kind,
+                        "region": region,
+                        "offset": bucket,
+                        "labels": n,
+                        "agreement": agree_sum[k, r, b] / n,
+                        "mean_p_top1": top_sum[k, r, b] / n,
+                        "mean_p_label": label_sum[k, r, b] / n,
+                    }
+                )
 
     print("\nlabel == target greedy, by sample type / region / offset inside the turn")
     print(f"{'type':<6} {'region':<10} {'offset':<12} {'labels':>8} {'agree':>7} {'p_top1':>7} {'p_label':>7}")
@@ -284,9 +375,15 @@ def main():
             f"{r['agreement']:>7.3f} {r['mean_p_top1']:>7.3f} {r['mean_p_label']:>7.3f}"
         )
 
-    summary = {kind: {k: describe(v) for k, v in s.items()} for kind, s in sample_stats.items()}
+    summary = {
+        kind: {k: describe(v) for k, v in s.items()}
+        for kind, s in sample_stats.items()
+        if s["turns"]
+    }
     for kind, s in sample_stats.items():
         n = len(s["turns"])
+        if n == 0:
+            continue
         print(f"\n[{kind}] {n} samples")
         for key in (
             "sequence_tokens",
