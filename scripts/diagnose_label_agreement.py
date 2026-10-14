@@ -32,11 +32,11 @@ import io
 import json
 import os
 import random
-import time
 
 import numpy as np
 import torch
 from safetensors import safe_open
+from tqdm import tqdm
 from transformers import AutoTokenizer
 
 BUCKETS = (0, 512, 1024, 2048, 4096, 8192, 16384, 32768)
@@ -72,6 +72,12 @@ def parse_args():
     parser.add_argument("--loop-ngram", type=int, default=32)
     parser.add_argument("--chunk", type=int, default=512, help="labels per lm_head matmul")
     parser.add_argument("--workers", type=int, default=8, help="record loader processes")
+    parser.add_argument(
+        "--prefetch",
+        type=int,
+        default=2,
+        help="records queued per worker; each holds ~10 MiB of hidden rows in /dev/shm",
+    )
     parser.add_argument("--device", default="auto")
     parser.add_argument("--examples", type=int, default=20, help="mismatches to print")
     parser.add_argument("--seed", type=int, default=0)
@@ -114,7 +120,9 @@ def load_record(path):
 
 def list_records(features):
     paths = []
-    for root, _, files in os.walk(features):
+    walk = tqdm(os.walk(features), desc="listing", unit="dir", dynamic_ncols=True)
+    for root, _, files in walk:
+        walk.set_postfix(records=len(paths), refresh=False)
         for name in files:
             if name.startswith("data_") and name.endswith((".ckpt", ".ckpt.gz")):
                 paths.append(os.path.join(root, name))
@@ -205,6 +213,8 @@ class RecordDataset(torch.utils.data.Dataset):
             pick = np.sort(rng.choice(len(positions), limit, replace=False))
             positions, regions, offsets = positions[pick], regions[pick], offsets[pick]
 
+        hidden = last[torch.from_numpy(positions - 1)].contiguous()
+        bf16 = hidden.dtype == torch.bfloat16
         valid = int((mask[:-1] & mask[1:]).sum())
         stats = {
             "sequence_tokens": len(ids),
@@ -226,7 +236,11 @@ class RecordDataset(torch.utils.data.Dataset):
             "buckets": np.searchsorted(BUCKETS, offsets, side="right") - 1,
             "offsets": offsets,
             "labels": ids[positions],
-            "hidden": last[torch.from_numpy(positions - 1)].clone(),
+            # As plain numpy bytes: a torch tensor would travel through
+            # torch.multiprocessing shared memory, whose handles keep each
+            # worker alive for DataLoader's 5 s join timeout at shutdown.
+            "hidden": hidden.view(torch.int16).numpy() if bf16 else hidden.numpy(),
+            "hidden_bf16": bf16,
             "stats": stats,
         }
 
@@ -261,14 +275,18 @@ def main():
         raise SystemExit(f"no data_*.ckpt under {args.features}")
     if args.num_samples and len(paths) > args.num_samples:
         paths = random.sample(paths, args.num_samples)
-    print(f"scoring {len(paths)} records with {args.workers} loader workers")
+    workers = min(args.workers, len(paths))
+    cores = os.cpu_count() or 1
+    if workers > cores:
+        print(f"warning: {workers} workers on {cores} cores; extra workers only add overhead")
+    print(f"scoring {len(paths)} records with {workers} loader workers")
 
     loader = torch.utils.data.DataLoader(
         RecordDataset(paths, args, think_end),
         batch_size=None,
-        num_workers=args.workers,
+        num_workers=workers,
         collate_fn=identity,
-        prefetch_factor=4 if args.workers > 0 else None,
+        prefetch_factor=args.prefetch if workers > 0 else None,
     )
     # Fork the loader workers before the device runtime comes up.
     records = iter(loader)
@@ -284,14 +302,17 @@ def main():
     label_sum = np.zeros(shape)
     sample_stats = {kind: {key: [] for key in STAT_KEYS + ("sample_agreement",)} for kind in KINDS}
     examples, mismatches = [], 0
-    started = time.time()
 
     with torch.inference_mode():
-        for done, item in enumerate(records, 1):
+        progress = tqdm(records, total=len(paths), desc="scoring", unit="rec", dynamic_ncols=True)
+        for done, item in enumerate(progress, 1):
             if "skip" in item:
-                print(f"skip {item['path']}: {item['skip']}")
+                progress.write(f"skip {item['path']}: {item['skip']}")
                 continue
-            hidden = item["hidden"].to(device=device, dtype=lm_head.dtype, non_blocking=True)
+            hidden = torch.from_numpy(item["hidden"])
+            if item["hidden_bf16"]:
+                hidden = hidden.view(torch.bfloat16)
+            hidden = hidden.to(device=device, dtype=lm_head.dtype)
             labels = torch.from_numpy(item["labels"]).to(device)
             tops, top_ids, label_ps = [], [], []
             for lo in range(0, len(labels), args.chunk):
@@ -344,9 +365,13 @@ def main():
                     examples.append(example)
                 else:
                     examples[slot] = example
-            if done % 100 == 0:
-                rate = done / (time.time() - started)
-                print(f"  {done}/{len(paths)}  {rate:.1f} records/s")
+            if done % 10 == 0:
+                running = {
+                    KINDS[k]: f"{agree_sum[k].sum() / count[k].sum():.3f}"
+                    for k in range(len(KINDS))
+                    if count[k].sum()
+                }
+                progress.set_postfix(agree=running, refresh=False)
 
     rows = []
     for k, kind in enumerate(KINDS):
