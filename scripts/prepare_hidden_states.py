@@ -43,6 +43,15 @@ torchrun --nproc_per_node=8 \
     --strategy dspark \
     --draft-model-config configs/deepseek-v4-flash-dspark.json
 
+To add a new dataset to a feature directory whose old features are partly kept
+(continued training), delete the old features you no longer want, declare the
+index ranges you kept, and point --output-path at the same directory. The new
+samples fill the indices outside those ranges, gaps first; anything on disk
+outside them is reported as a conflict before the target is touched:
+    ... --output-path ./cache/hidden_states/dsv4-mix \
+    --data-path ./cache/dataset/new.jsonl \
+    --reserved-index-ranges 0-200000,300000-400000
+
 For pre-formatted data (with chat template already applied), add --is-preformatted:
 torchrun --nproc_per_node=2 \
     scripts/prepare_hidden_states.py \
@@ -94,6 +103,12 @@ from specforge.distributed import (
     is_tp_rank_0,
 )
 from specforge.offline_capture import OfflineSGLangCapture, load_offline_capture
+from specforge.offline_capture.reserved_indices import (
+    IndexMap,
+    ReservedIndexConflict,
+    parse_index_ranges,
+    plan_reserved_capture,
+)
 from specforge.utils import (
     get_local_device,
     load_tokenizer,
@@ -345,6 +360,19 @@ def parse_args():
         help="Number of files per subdirectory.",
     )
     others_group.add_argument(
+        "--reserved-index-ranges",
+        type=str,
+        nargs="+",
+        default=None,
+        help=(
+            "Index ranges of features already in --output-path that are kept, "
+            "e.g. 0-200000,300000-400000 (half-open like the rows_* directory "
+            "names: 0-200000 is data_0..data_199999). The new dataset goes to "
+            "the other indices in order, gaps first. Every other feature file "
+            "in the directory is a conflict reported before capture."
+        ),
+    )
+    others_group.add_argument(
         "--compress",
         action="store_true",
         help="Compress hidden state files on disk (gzip).",
@@ -409,6 +437,18 @@ def parse_args():
     ]
     if len(set(resolved)) != len(resolved):
         parser.error("each data file may be passed only once")
+    if args.reserved_index_ranges is not None:
+        try:
+            args.reserved_index_ranges = parse_index_ranges(args.reserved_index_ranges)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if not args.skip_vocab_mapping and args.vocab_mapping_path is None:
+            parser.error(
+                "--reserved-index-ranges would build vocab_mapping.pt from the new "
+                "dataset alone; pass --skip-vocab-mapping (and build it over the "
+                "whole directory with scripts/build_vocab_mapping.py) or reuse one "
+                "with --vocab-mapping-path"
+            )
     return args
 
 
@@ -738,6 +778,73 @@ def _publish_dataset_manifest(
         if result[0] is not None:
             reason = result[0]["error"]
         raise RuntimeError(f"failed to publish the dataset manifest: {reason}")
+
+
+def write_reserved_dataset_manifest(
+    output_path: str,
+    manifest: Mapping[str, object],
+    reserved,
+    file_group_size: int,
+) -> Tuple[str, List[Tuple[int, int]], List[str]]:
+    """Place a new dataset beside kept features and record it.
+
+    The manifest of the directory's previous run is kept inside the new one,
+    so the directory's history stays readable after any number of additions.
+    """
+
+    manifest_path = os.path.join(output_path, DATASET_MANIFEST_NAME)
+    existing = None
+    if os.path.exists(manifest_path):
+        with open(manifest_path, encoding="utf-8") as stream:
+            existing = json.load(stream)
+    plan = plan_reserved_capture(
+        output_path=output_path,
+        reserved=reserved,
+        base_manifest=manifest,
+        existing_manifest=existing,
+        file_group_size=file_group_size,
+    )
+    report = list(plan.report)
+    if plan.resumed:
+        report.insert(0, "resuming the same incremental capture")
+    else:
+        os.makedirs(output_path, exist_ok=True)
+        temporary_path = f"{manifest_path}.{uuid.uuid4().hex}.tmp"
+        with open(temporary_path, "w", encoding="utf-8") as stream:
+            json.dump(plan.manifest, stream, indent=2, ensure_ascii=False)
+        os.replace(temporary_path, manifest_path)
+    return manifest_path, plan.assigned, report
+
+
+def _publish_reserved_dataset_manifest(
+    args: argparse.Namespace, manifest: Optional[Mapping[str, object]]
+) -> IndexMap:
+    """Plan on global rank 0, then give every rank the same index map."""
+
+    result = [None]
+    if dist.get_rank() == 0:
+        try:
+            path, assigned, report = write_reserved_dataset_manifest(
+                args.output_path,
+                manifest,
+                args.reserved_index_ranges,
+                args.file_group_size,
+            )
+            print(f"Incremental capture into {args.output_path} ({path}):")
+            for line in report:
+                print(f"  {line}")
+            result[0] = {"assigned": assigned}
+        except ReservedIndexConflict as exc:
+            result[0] = {"error": str(exc)}
+        except BaseException as exc:
+            result[0] = {"error": f"{type(exc).__name__}: {exc}"}
+    dist.broadcast_object_list(result, src=0)
+    if result[0] is None or "error" in result[0]:
+        reason = "rank 0 did not publish a result"
+        if result[0] is not None:
+            reason = result[0]["error"]
+        raise RuntimeError(f"incremental capture refused: {reason}")
+    return IndexMap(result[0]["assigned"])
 
 
 def _generate_shared_vocab_mapping(
@@ -1194,7 +1301,11 @@ class HiddenStatesGenerator:
             self.pending_futures.clear()
 
     def _prepare_output_dirs(
-        self, output_path: str, start_idx: int, total_samples: int
+        self,
+        output_path: str,
+        start_idx: int,
+        total_samples: int,
+        index_map: Optional[IndexMap] = None,
     ) -> None:
         """
         The dataset is organized into groups of files, each group has a folder which contains the files for this group. For example, if the
@@ -1210,15 +1321,21 @@ class HiddenStatesGenerator:
         """
         if not is_tp_rank_0() or total_samples == 0:
             return
-        start_group = (start_idx // self.file_group_size) * self.file_group_size
-        end_sample_idx = start_idx + total_samples - 1
-        end_group = (end_sample_idx // self.file_group_size) * self.file_group_size
-        for group_start_idx in range(start_group, end_group + 1, self.file_group_size):
-            grouped_subdir = (
-                f"rows_{group_start_idx}-{group_start_idx + self.file_group_size}"
-            )
-            output_dir = os.path.join(output_path, grouped_subdir)
-            os.makedirs(output_dir, exist_ok=True)
+        if index_map is None:
+            spans = [(start_idx, start_idx + total_samples)]
+        else:
+            spans = index_map.spans(start_idx, start_idx + total_samples)
+        for first, stop in spans:
+            start_group = (first // self.file_group_size) * self.file_group_size
+            end_group = ((stop - 1) // self.file_group_size) * self.file_group_size
+            for group_start_idx in range(
+                start_group, end_group + 1, self.file_group_size
+            ):
+                grouped_subdir = (
+                    f"rows_{group_start_idx}-{group_start_idx + self.file_group_size}"
+                )
+                output_dir = os.path.join(output_path, grouped_subdir)
+                os.makedirs(output_dir, exist_ok=True)
 
     def _check_existing_files_batch(
         self, output_path: str, global_indices: List[int]
@@ -1283,6 +1400,7 @@ class HiddenStatesGenerator:
         output_path: str,
         start_idx: int = 0,
         samples_per_dp: int = 0,
+        index_map: Optional[IndexMap] = None,
     ):
         """
         This version prioritizes minimal CPU RAM usage above all else, even at the cost of performance.
@@ -1290,7 +1408,7 @@ class HiddenStatesGenerator:
         - It avoids batching GPU-to-CPU transfers.
         - It ensures only one sample's data is in RAM for I/O at any given time.
         """
-        self._prepare_output_dirs(output_path, start_idx, samples_per_dp)
+        self._prepare_output_dirs(output_path, start_idx, samples_per_dp, index_map)
 
         tp_group = get_tp_group()
         tp_group_ranks = dist.get_process_group_ranks(tp_group)
@@ -1310,7 +1428,19 @@ class HiddenStatesGenerator:
 
         for batch_idx, batch in enumerate(progress_bar):
             batch_size = batch["input_ids"].size(0)
-            current_batch_indices = list(range(global_idx, global_idx + batch_size))
+            # DistributedSampler pads every rank to the same length by
+            # repeating samples; positions past this rank's share are those
+            # repeats, which would land on another rank's (or no) index.
+            in_share = [
+                position < start_idx + samples_per_dp
+                for position in range(global_idx, global_idx + batch_size)
+            ]
+            current_batch_indices = [
+                index_map(position) if index_map is not None and keep else position
+                for position, keep in zip(
+                    range(global_idx, global_idx + batch_size), in_share
+                )
+            ]
 
             # # Step 1: Synchronize valid indices across TP group
             # we check which files already exist and sync this info across TP ranks
@@ -1330,7 +1460,9 @@ class HiddenStatesGenerator:
 
             # Step 1: TP rank 0 checks which samples need processing
             valid_indices_in_batch = [
-                i for i, exists in enumerate(exists_tensor) if not exists
+                i
+                for i, exists in enumerate(exists_tensor)
+                if not exists and in_share[i]
             ]
             sample_global_indices = [
                 current_batch_indices[i] for i in valid_indices_in_batch
@@ -1599,7 +1731,11 @@ def main():
             total_samples=len(eagle3_dataset),
         )
         print_dataset_mix(manifest)
-    _publish_dataset_manifest(args.output_path, manifest)
+    index_map = None
+    if args.reserved_index_ranges is None:
+        _publish_dataset_manifest(args.output_path, manifest)
+    else:
+        index_map = _publish_reserved_dataset_manifest(args, manifest)
 
     if args.skip_vocab_mapping:
         if dist.get_rank() == 0:
@@ -1670,6 +1806,7 @@ def main():
                 output_path=args.output_path,
                 start_idx=start_idx,
                 samples_per_dp=samples_per_dp,
+                index_map=index_map,
             )
 
     finally:
