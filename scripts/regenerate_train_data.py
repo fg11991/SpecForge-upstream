@@ -28,6 +28,27 @@ python scripts/regenerate_train_data.py \
     --output-file-path ./cache/dataset/opc_train_regen_first_turn.jsonl \
     --resume \
     --reasoning save
+
+3. Agent trajectories: --regen-last-turn.
+The default mode regenerates every assistant turn of a user/assistant chat. An
+agent trajectory cannot be replayed that way: its tool responses answer the
+tool calls the original model made, so a regenerated call would leave them
+answering a question nobody asked. --regen-last-turn instead keeps the whole
+prefix (system, user, assistant tool calls, tool responses) as it is, sends it
+once together with the row's `tools`, and appends the single assistant turn the
+target writes next -- a tool call or a final answer. The row's last message
+must therefore be `user` or `tool`; a trailing assistant turn is treated as the
+reference answer and dropped. The prefix is written back exactly as it was sent
+(history reasoning removed), so training renders the prompt the target saw.
+Supervise these files on the last turn only (prepare_hidden_states.py
+--last-turn-data-path): the earlier assistant turns are not the target's.
+
+Serve with a tool parser (vLLM: --enable-auto-tool-choice --tool-call-parser
+qwen3_coder) to get structured `tool_calls` back, or pass --tool-choice none to
+keep the call as raw text in `content`. --return-token-ids additionally stores
+the token ids vLLM prefilled and sampled, which
+scripts/check_chat_format_consistency.py --last-turn compares against the
+training render.
 """
 
 import argparse
@@ -85,6 +106,193 @@ def validate_regen_input(data: Any) -> str | None:
         data.get("conversations"),
         error_style="regeneration",
     )
+
+
+LAST_TURN_ROLES = ("system", "user", "assistant", "tool")
+# The prefix fields that reach the chat template. Reasoning is left out on
+# purpose, as build_query_kwargs drops it from history in the default mode:
+# whether a server forwards it to the template depends on its version, and the
+# saved prefix has to be the prompt the target actually saw.
+LAST_TURN_MESSAGE_KEYS = ("role", "content", "tool_calls", "tool_call_id", "name")
+
+
+def get_row_messages(data: Dict[str, Any]) -> Any:
+    """Return a row's message list, under ShareGPT's key or OpenAI's."""
+    if "conversations" in data:
+        return data["conversations"]
+    return data.get("messages")
+
+
+def _as_plain(value: Any) -> Any:
+    """Turn an OpenAI client object (or a test stub) into dicts and lists."""
+    if hasattr(value, "model_dump"):
+        return value.model_dump()
+    if isinstance(value, dict):
+        return {key: _as_plain(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_as_plain(item) for item in value]
+    if hasattr(value, "__dict__"):
+        return {key: _as_plain(item) for key, item in vars(value).items()}
+    return value
+
+
+def normalize_tool_calls(tool_calls: Any) -> List[Dict[str, Any]]:
+    """Return OpenAI-shaped tool calls whose arguments are a JSON object string.
+
+    vLLM and the training parser both ``json.loads`` the arguments before the
+    template renders them, so a call stored this way renders the same on both
+    sides. Raises ``ValueError`` for a call that cannot be sent.
+    """
+    if isinstance(tool_calls, str):
+        tool_calls = json.loads(tool_calls)
+    tool_calls = _as_plain(tool_calls)
+    if not isinstance(tool_calls, list) or not tool_calls:
+        raise ValueError("tool_calls must be a non-empty list")
+    normalized = []
+    for index, call in enumerate(tool_calls):
+        function = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(function, dict):
+            raise ValueError(f"tool call {index} has no function object")
+        name = function.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"tool call {index} has no function name")
+        arguments = function.get("arguments")
+        if arguments is None or arguments == "":
+            arguments = {}
+        elif isinstance(arguments, str):
+            arguments = json.loads(arguments)
+        if not isinstance(arguments, dict):
+            raise ValueError(f"tool call {index} arguments are not a JSON object")
+        normalized.append(
+            {
+                "id": call.get("id") or f"call_{index}",
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": json.dumps(arguments, ensure_ascii=False),
+                },
+            }
+        )
+    return normalized
+
+
+def build_last_turn_prompt(messages: Any) -> List[Dict[str, Any]]:
+    """Return the prefix --regen-last-turn sends, or raise ``ValueError``.
+
+    A trailing assistant turn is the reference answer and is dropped; what is
+    left has to end where the target speaks next, on a user or tool message.
+    """
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("Missing or empty conversations list")
+    messages = list(messages)
+    if isinstance(messages[-1], dict) and messages[-1].get("role") == "assistant":
+        messages.pop()
+
+    prompt: List[Dict[str, Any]] = []
+    saw_user = False
+    calls_open = False
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise ValueError(f"Invalid message at position {index}: expected object")
+        role = message.get("role")
+        if role not in LAST_TURN_ROLES:
+            raise ValueError(f"Invalid message role: {role}")
+        previous = prompt[-1]["role"] if prompt else None
+        content = message.get("content")
+
+        if role == "system":
+            if prompt:
+                raise ValueError("System message must be at the beginning")
+        elif not saw_user and role != "user":
+            if role == "assistant":
+                raise ValueError("Data starts with an assistant message")
+            raise ValueError(f"Data starts with a {role} message")
+
+        if role in ("system", "user"):
+            if isinstance(content, str):
+                if role == "user" and not content.strip():
+                    raise ValueError(f"Empty user message at position {index}")
+            elif not isinstance(content, list):
+                raise ValueError(
+                    f"Invalid message content at position {index}: "
+                    "expected a string or a list of parts"
+                )
+            saw_user = saw_user or role == "user"
+        elif role == "assistant":
+            if previous not in ("user", "tool"):
+                raise ValueError(
+                    f"Invalid conversation role order at position {index}: "
+                    f"assistant after {previous}"
+                )
+            if content is not None and not isinstance(content, str):
+                raise ValueError(
+                    f"Invalid message content at position {index}: "
+                    "expected a string"
+                )
+            calls_open = bool(message.get("tool_calls"))
+            if not calls_open and not (content or "").strip():
+                raise ValueError(
+                    f"Assistant message at position {index} has neither "
+                    "content nor tool_calls"
+                )
+        else:  # tool
+            if previous not in ("assistant", "tool") or not calls_open:
+                raise ValueError(
+                    f"Tool message at position {index} answers no tool call"
+                )
+            if not isinstance(content, (str, list)):
+                raise ValueError(
+                    f"Invalid message content at position {index}: "
+                    "expected a string or a list of parts"
+                )
+
+        if role != "tool" and role != "assistant":
+            calls_open = False
+        sent = {
+            key: message[key]
+            for key in LAST_TURN_MESSAGE_KEYS
+            if message.get(key) is not None
+        }
+        if role == "assistant":
+            sent["content"] = content or ""
+            if sent.get("tool_calls"):
+                sent["tool_calls"] = normalize_tool_calls(sent["tool_calls"])
+            else:
+                sent.pop("tool_calls", None)
+        prompt.append(sent)
+
+    if not saw_user:
+        raise ValueError("Data does not contain a user message")
+    if prompt[-1]["role"] not in ("user", "tool"):
+        raise ValueError(
+            "Conversation must end with a user or tool message, "
+            f"got {prompt[-1]['role']}"
+        )
+    return prompt
+
+
+def get_row_tools(data: Dict[str, Any]) -> List[Dict[str, Any]] | None:
+    """Return the row's tool schemas as a list, or ``None`` when it has none."""
+    tools = data.get("tools")
+    if isinstance(tools, str):
+        tools = json.loads(tools) if tools.strip() else None
+    if tools is None:
+        return None
+    if not isinstance(tools, list):
+        raise ValueError("tools must be a list of tool schemas")
+    return tools or None
+
+
+def validate_last_turn_input(data: Any) -> str | None:
+    """Return why a row cannot go through --regen-last-turn, or ``None``."""
+    if not isinstance(data, dict):
+        return "Expected a JSON object"
+    try:
+        build_last_turn_prompt(get_row_messages(data))
+        get_row_tools(data)
+    except ValueError as exc:
+        return str(exc)
+    return None
 
 
 def set_skipped(data: Any, error: str) -> Dict[str, Any]:
@@ -185,6 +393,33 @@ def parse_arguments():
         action="store_true",
         help="Resume from existing output file, skip already processed samples",
     )
+    data_group.add_argument(
+        "--regen-last-turn",
+        action="store_true",
+        help=(
+            "Keep each row's prefix (system/user/assistant tool calls/tool "
+            "responses) and regenerate only the next assistant turn, sending "
+            "the row's `tools`; see the module docstring"
+        ),
+    )
+    data_group.add_argument(
+        "--tool-choice",
+        choices=["auto", "none"],
+        default="auto",
+        help=(
+            "tool_choice sent with --regen-last-turn rows that declare tools. "
+            "'auto' needs a server started with a tool-call parser and returns "
+            "structured tool_calls; 'none' keeps the call as raw text in content"
+        ),
+    )
+    data_group.add_argument(
+        "--return-token-ids",
+        action="store_true",
+        help=(
+            "With --regen-last-turn, store the prompt and completion token ids "
+            "the server used (vLLM >= 0.10.2) under `regen_token_ids`"
+        ),
+    )
 
     # sglang server
     server_group = parser.add_argument_group("sglang server")
@@ -267,6 +502,101 @@ def build_query_kwargs(args, messages, max_tokens=None):
     return query_kwargs
 
 
+def _response_field(obj: Any, name: str) -> Any:
+    """Read a field the OpenAI client may only keep in ``model_extra``."""
+    value = getattr(obj, name, None)
+    if value is None:
+        model_extra = getattr(obj, "model_extra", None)
+        if isinstance(model_extra, dict):
+            value = model_extra.get(name)
+    return value
+
+
+def regenerate_last_turn(args, client, data, max_tokens=None) -> Dict[str, Any]:
+    """Regenerate the assistant turn that follows the row's prefix."""
+    try:
+        prompt = build_last_turn_prompt(get_row_messages(data))
+        tools = get_row_tools(data)
+    except ValueError as exc:
+        return set_skipped(data, str(exc))
+
+    query_kwargs = build_query_kwargs(args, prompt, max_tokens)
+    if tools:
+        query_kwargs["tools"] = tools
+        query_kwargs["tool_choice"] = args.tool_choice
+    if args.return_token_ids:
+        query_kwargs.setdefault("extra_body", {})["return_token_ids"] = True
+
+    try:
+        resp = client.chat.completions.create(**query_kwargs)
+    except Exception as e:
+        data["status"] = "error"
+        data["error"] = str(e)
+        return data
+
+    choice = resp.choices[0]
+    response_message = choice.message
+    response_text = response_message.content
+    if not isinstance(response_text, str):
+        response_text = ""
+    reasoning_content = extract_reasoning(response_message)
+    try:
+        tool_calls = (
+            normalize_tool_calls(response_message.tool_calls)
+            if getattr(response_message, "tool_calls", None)
+            else []
+        )
+    except ValueError as exc:
+        return set_skipped(data, f"Unusable tool call in the response: {exc}")
+
+    if args.return_token_ids:
+        prompt_ids = _response_field(resp, "prompt_token_ids")
+        completion_ids = _response_field(choice, "token_ids")
+        if not isinstance(prompt_ids, list) or not isinstance(completion_ids, list):
+            data["status"] = "error"
+            data["error"] = (
+                "--return-token-ids: the server returned no prompt_token_ids / "
+                "token_ids (needs vLLM >= 0.10.2)"
+            )
+            return data
+        data["regen_token_ids"] = {"prompt": prompt_ids, "completion": completion_ids}
+
+    # The server probe sends max_tokens=1 and expects a cut-off answer.
+    if max_tokens is None:
+        if getattr(choice, "finish_reason", None) == "length":
+            return set_skipped(
+                data, "Generation stopped at --max-tokens before the turn ended"
+            )
+        if not response_text.strip() and not tool_calls:
+            data["status"] = "error"
+            data["error"] = "Last-turn generation returned neither content nor tool_calls"
+            return data
+        if has_think_marker(response_text):
+            return set_skipped(data, "Assistant content contains a thinking marker")
+        if args.reasoning == "save":
+            if not isinstance(reasoning_content, str) or not reasoning_content.strip():
+                data["status"] = "error"
+                data["error"] = "Reasoning generation requires non-empty reasoning_content"
+                return data
+            if has_think_marker(reasoning_content):
+                return set_skipped(
+                    data, "Reasoning response contains a residual thinking marker"
+                )
+
+    resp_msg = {"role": "assistant", "content": response_text}
+    if args.reasoning == "save" and isinstance(reasoning_content, str):
+        resp_msg["reasoning_content"] = reasoning_content
+    if tool_calls:
+        resp_msg["tool_calls"] = tool_calls
+
+    data.pop("messages", None)
+    data["conversations"] = prompt + [resp_msg]
+    if tools:
+        data["tools"] = tools
+    data["status"] = "success"
+    return data
+
+
 def call_sglang(
     args,
     server_address: str,
@@ -280,6 +610,9 @@ def call_sglang(
             "SpecForge's data extra with `pip install 'specforge[data]'`"
         ) from _OPENAI_IMPORT_ERROR
     client = OpenAI(base_url=f"http://{server_address}/v1", api_key="None")
+
+    if getattr(args, "regen_last_turn", False):
+        return regenerate_last_turn(args, client, data, max_tokens)
 
     messages = data["conversations"]
     regenerated_messages = []
@@ -365,6 +698,9 @@ def main():
     if args.max_tokens <= 0:
         raise ValueError("Max tokens must be greater than 0")
 
+    if args.return_token_ids and not args.regen_last_turn:
+        raise ValueError("--return-token-ids is only supported with --regen-last-turn")
+
     print(f"Configuration:")
     print(f"  Model path: {args.model}")
     print(f"  Max tokens: {args.max_tokens}")
@@ -374,6 +710,7 @@ def main():
     print(f"  Input file: {args.input_file_path}")
     print(f"  Output file: {args.output_file_path}")
     print(f"  Resume mode: {args.resume}")
+    print(f"  Regenerate last turn only: {args.regen_last_turn}")
     print("-" * 50)
     total_lines = count_lines(args.input_file_path)
 
@@ -416,7 +753,8 @@ def main():
         if result is not None and result.get("status") == "success":
             valid_server_addresses.append(server_address)
         else:
-            print(f"Server {server_address} is not available")
+            reason = result.get("error") if isinstance(result, dict) else None
+            print(f"Server {server_address} is not available: {reason}")
 
     if len(valid_server_addresses) == 0:
         raise ValueError("No server address is available")
@@ -469,7 +807,11 @@ def main():
                 break
 
             data = json.loads(line.strip())
-            invalid_reason = validate_regen_input(data)
+            invalid_reason = (
+                validate_last_turn_input(data)
+                if args.regen_last_turn
+                else validate_regen_input(data)
+            )
             if invalid_reason is not None:
                 skipped_file_handle.write(
                     json.dumps(set_skipped(data, invalid_reason), ensure_ascii=False)
