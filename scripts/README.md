@@ -21,6 +21,8 @@
    │
    │  scripts/prepare_data.py            公开数据集 → SpecForge 对话格式
    │  scripts/regenerate_train_data.py   用目标模型重生成回答（对齐输出分布）
+   │  scripts/build_agent_distill_prompts.py  agent 轨迹 → 逐轮 prompt（配 --regen-last-turn）
+   │  scripts/evaluate_agent_distill.py  agent 蒸馏结果文本级评测
    │  scripts/normalize_thinking_field.py  思维链搬进 reasoning_content
    │  scripts/expand_reasoning_conversations.py  一轮生成拆成一条训练样本
    ▼
@@ -42,6 +44,7 @@
    │         vocab_mapping/vocab_mapping.pt（未 --skip-vocab-mapping 时）
    │
    │  scripts/scan_offline_feature_eligibility.py  特征目录体检
+   │  scripts/diagnose_label_agreement.py          label 是不是目标模型自己的 greedy 选择
    │  ② scripts/build_vocab_mapping.py             裁剪词表（不用重抓特征）
    ▼
    │  ③ specforge train --config examples/configs/<recipe>.yaml
@@ -133,6 +136,7 @@ torchrun --standalone --nproc_per_node=8 \
 | `--build-dataset-num-proc` | tokenize 的进程数，给大就行（64 起）。 |
 | `--skip-vocab-mapping` | 跳过 loss token 计数和 `vocab_mapping.pt` 生成。全词表草稿模型都应该加——省一遍全量扫描，而且后面随时能用 `build_vocab_mapping.py` 补。 |
 | `--print-samples` | rank 0 上打印每个数据文件的前几条：渲染后的对话 + 标出来的监督 token + loss mask。**第一次换模板/换数据一定要看一眼。** |
+| `--reserved-index-ranges` | 往一个已有特征目录里**加新数据集**、同时保留部分旧特征。左闭右开、逗号分隔，如 `0-200000,300000-400000`：这些下标保留旧特征，新样本按顺序先填空隙、再接在最后一段之后。开跑前（碰目标模型之前）会扫一遍整个输出目录，范围外的旧文件、重复或错位的副本、空文件、模板/渲染器与保留那次不一致，都直接拒绝并给出修法；同一个任务断点续跑认自己的文件。manifest 会保留上一份，结束时打印下次该保留的范围。 |
 
 **inference / others**
 
@@ -425,7 +429,9 @@ attention 张量就对不上。判断依据是两边的 `configs/*.json`，不�
 | 脚本 | 用途 |
 | --- | --- |
 | `prepare_data.py` | 公开数据集 → SpecForge 对话 JSONL。支持 ultrachat / sharegpt / eaglechat / perfectblend 系列 / magpie / opc 等预设，`--sample-size`、`--split-eval`。 |
-| `regenerate_train_data.py` | 拿一组在跑的 SGLang server 用目标模型重新生成回答，让草稿模型对齐目标模型的输出分布。`--server-address` 可以给多个做负载分摊，`--resume` 断点续跑，`--reasoning save` 保留思维链。 |
+| `regenerate_train_data.py` | 拿一组在跑的 SGLang / vLLM server 用目标模型重新生成回答，让草稿模型对齐目标模型的输出分布。`--server-address` 可以给多个做负载分摊，`--resume` 断点续跑，`--reasoning save` 保留思维链。**agent 轨迹用 `--regen-last-turn`**：tool response 回答的是原模型发的 tool call，逐轮重生成会让它们答非所问，所以这个模式保留整个前缀（system / user / 历史 tool call / tool response）原样，连同行里的 `tools` 发一次，只追加目标模型接下来写的那一轮（tool call 或最终回答）。行的最后一条必须是 `user` 或 `tool`，结尾的 assistant 当参考答案丢掉；前缀按发出去的样子写回（去掉历史 reasoning）。服务端带 tool parser（vLLM：`--enable-auto-tool-choice --tool-call-parser qwen3_coder`）拿结构化 `tool_calls`，否则 `--tool-choice none` 让调用留在 `content` 里；`--return-token-ids` 额外存下 vLLM 实际 prefill 和采样的 token id，供 `check_chat_format_consistency.py --last-turn` 对拍。产物抓特征时走 `--last-turn-data-path`。 |
+| `build_agent_distill_prompts.py` | 把 OpenAI 格式的 agent 轨迹（`<input>/<category>/轨迹数据/<session>.json`）切成 `--regen-last-turn` 的输入：每个 assistant 轮都是一个切点，它之前的消息就是 prompt，`split_type` 标 `tool_call` / `final_answer`。`--max-per-trajectory` 限每条轨迹取几个切点，`--seed` 打乱。 |
+| `evaluate_agent_distill.py` | 不需要目标模型和特征，在抓特征之前就判 `--regen-last-turn` 的产出值不值得存。每一遍（如一遍 greedy、两遍采样）各自统计：成功 / 报错 / 跳过和主要失败原因；tool_call vs final_answer 以及和原轨迹的选择一致率（不一致不算错，蒸馏要的就是目标自己的选择）；tool call 按 schema 校验（未知工具、缺必填 / 多余参数、类型、`true/false/null` 会被模板渲染成 Python 字面量）；长度和贴近 `--max-tokens` 的比例；推理 / 正文的重复循环、思考模式下空推理、回答语言与用户不一致。多遍之间在共享 prompt 上比完全相同、轮型相同、调用相同和文本相似度，看采样比 greedy 多带来多少。给 `--tokenizer-path` 时按 token 计长度，`--count-prompt-tokens` 顺带估离线特征磁盘。 |
 | `normalize_thinking_field.py` | 把塞在 `content` 里的思维链搬到 `reasoning_content`。蒸馏语料常见形态是「思考 + 裸 `</think>` + 答案」挤在一个字符串里，外加一个空的 `thinking` 字段——Qwen3.6 的模板碰巧能救，但救得静默且有损，而且只要 `reasoning_content` 存在但为空就彻底失效。`--verify` 会逐行证明改写前后渲染出同样的 token，拆不干净的行进 `--skipped-file-path`，不瞎猜。 |
 | `expand_reasoning_conversations.py` | 把对话级的 JSONL 拆成「一次 assistant 生成 = 一行训练样本」。 |
 | `convert_conversations_to_preformatted.py` | 对话 JSONL → 预渲染 `text` JSONL。用目标 tokenizer 自己的模板渲染，`reasoning_content` 和 `tool_calls` 走训练同一套 parser，顶层 tool schema 也会传给 `apply_chat_template`。 |
@@ -434,7 +440,8 @@ attention 张量就对不上。判断依据是两边的 `configs/*.json`，不�
 
 | 脚本 | 用途 |
 | --- | --- |
-| `check_chat_format_consistency.py` | **训推一致性的主力工具。** 训练是 teacher forcing，数据集的 token 流**就是**训练信号；serving 用同一个模板但 `add_generation_prompt=True`、assistant 文本由目标模型自己产出。这个脚本把两边都渲染出来逐 token diff。默认模式扫全语料统计各类渲染风险，`--show --record N` 打印单条：训练文本、loss mask 区间、serving prompt、以及两条 token 流第一次分叉的位置。 |
+| `check_chat_format_consistency.py` | **训推一致性的主力工具。** 训练是 teacher forcing，数据集的 token 流**就是**训练信号；serving 用同一个模板但 `add_generation_prompt=True`、assistant 文本由目标模型自己产出。这个脚本把两边都渲染出来逐 token diff。默认模式扫全语料统计各类渲染风险，`--show --record N` 打印单条：训练文本、loss mask 区间、serving prompt、以及两条 token 流第一次分叉的位置。`--last-turn` 用于 `--regen-last-turn` 的 agent 行：serving prompt 是除最后一条外的全部消息（带 `tools`），只监督最后一个 assistant 轮；行里有 `regen_token_ids` 时直接和服务端实际用的 token 对拍。 |
+| `diagnose_label_agreement.py` | 读离线 DSpark 特征和目标的 `lm_head`，对每个被监督的 label 比较它和 `argmax(lm_head(target_last_hidden_states[t-1]))`（训练用的同一个 teacher）。用这个目标 greedy 重生成的数据应当几乎处处一致，数值上的近似平局只占一两个百分点；某个领域或位置段明显偏低，说明那部分不是这个目标 greedy 写出来的（重生成时用了非无损投机、权重不同、模板不一致），草稿模型在学目标永远不会验证通过的 token。按 CoT / NoCoT、推理区 / 正文区（以 `</think>` 为界）、label 在本轮内的偏移拆分，另报样本长度、多轮占比、锚点覆盖率、重复循环标记。`--workers` 个 DataLoader 进程读盘预处理，主进程只在卡上跑 lm_head。 |
 | `probe_target_agreement.py` | 问目标模型「这份语料你认不认」。格式一致只说明布局对得上，不说明这些文本是目标模型会产出的文本。`--mode teacher-force`（默认）把整条 token 流带 `echo` 发给 vLLM 读 prompt logprobs，在 loss mask 区域内、以 `</think>` 为界分别报 NLL / PPL / 语料 token 恰好是目标模型 argmax 的比例——**最后这个数是任何草稿模型接受率的天花板**。`--mode freerun` 则是让它从 `<think>\n` 开始自己贪心解码，对比它实际吐的 token。 |
 | `filter_trainable_conversations.py` | 用真实的 tokenizer + 模板 + `--max-length` 过一遍，只留下 loss mask 里有 N 个**连续**可训练 token 的行。默认 N=2，正好是 DSpark 的锚点下限。抓特征前必跑。 |
 | `validate_regenerated_data.py` | 重生成数据的结构校验：角色交替、空内容、重复行、`--expect-reasoning` / `--expect-non-reasoning` 断言。 |
@@ -475,13 +482,19 @@ q/k norm（目标是 `x*(1+w)`、草稿是 `x*w`，拷贝时加 1）、router、
 自己那份专家。64 专家组必须指明从哪些 MTP 专家开始：`--expert-ids`（逗号列表或 JSON 文件）或
 `--expert-selection stride`（等间隔）。只用 CPU；draft 直接按 BF16 构造（512 专家组 24.3 GiB，64 专家组 3.7 GiB），再加读入的 MTP 层约 4.8 GiB，512 专家组按峰值约 32 GiB 主机内存准备。
 
-### 4.6 设备与算子探针
+### 4.6 评测集构造
+
+| 脚本 | 用途 |
+| --- | --- |
+| `build_dsv4_completion_testset.py` | 领域 SFT 对话 → DeepSeek-V4 的 `/v1/completions` 测试集。每条源记录最多出一个样本：最后一个 assistant 轮是生成目标，之前的全部消息按 vLLM 渲染 DeepSeek-V4 chat 请求的方式拼成一个字符串，评测时原样发给 `/v1/completions`。渲染调的是 `specforge/data/encoding_dsv4.py`（vLLM `deepseek_v4_encoding.py` 的逐字拷贝），并复现 vLLM 的请求侧处理（思考开关、reasoning effort 映射、tools 放置、`--default-chat-template-kwargs`）。和官方 0731 encoder 不同的两处请求侧选择可切：`--tools-placement`、`--effort-semantics`。`--mode thinking / no_thinking / default / both`；`default` 按服务端默认参数解析成实际模式并写进文件名。只保留目标长度 > `--min-target-tokens`（默认 100）的记录；`--bos auto` 保证服务端看到的恰好是一个 BOS（逐条校验）。数据里的 Qwen 式 `/think` `/no_think` 对 V4 只是普通文本，默认保留并计数，`--qwen-think-switch strip` 去掉。 |
+
+### 4.7 设备与算子探针
 
 | 脚本 | 用途 |
 | --- | --- |
 | `probe_npu_fusion_attention.py` | 在昇腾机器上跑，回答 `torch_npu.npu_fusion_attention` 能不能替掉 DSpark 的 SDPA。逐条验：op 在不在、`atten_mask` 的极性、`pse` 是在 `scale` 之前还是之后加、**梯度到不到 `pse`**（可学习的 per-head `attn_sink` 是训练参数，悄悄吞掉它的梯度的路径再快也不能用）、非零 sink 下前向和梯度对不对、context 全被 mask 掉的 block 还留不留那个未屏蔽的零值 sink。每一条都和本文件里的参考实现对拍，所以挂了就是算子的问题。 |
 
-### 4.7 端到端闸门 `scripts/gates/`
+### 4.8 端到端闸门 `scripts/gates/`
 
 `scripts/gates/README.md` 里是一份「单样本过拟合」验证流程：用目标模型重生成十条样本 →
 在上面把 DSpark 训到过拟合 → 导出、起 SGLang、验证一个完整的 16 token draft block 被全盘接受。
@@ -493,7 +506,7 @@ q/k norm（目标是 `x*(1+w)`、草稿是 `x*w`，拷贝时加 1）、router、
 | `gates/run_dflash_chat_serving_gate.py` | DFlash 系的 chat serving 闸门。 |
 | `gates/normalize_dflash_export.py` | 闸门用的导出归一化。 |
 
-### 4.8 环境补丁
+### 4.9 环境补丁
 
 | 脚本 | 用途 |
 | --- | --- |
@@ -507,7 +520,9 @@ q/k norm（目标是 `x*(1+w)`、草稿是 `x*w`，拷贝时加 1）、router、
 
 - 三条主线里有两条（`prepare_hidden_states.py`、`build_vocab_mapping.py`）就在这个目录，
   第三条（`specforge train`）的上下文也全在这里——找工具的人第一眼会看的就是这。
-- 仓库根的 `README.md` 是上游 SpecForge 的项目介绍，不该被我们的作业流程冲掉。
+- 仓库根的 `README.md` 是本 fork 的首页（分支构成、模型适配状态、新增能力总览、
+  文档导航），只讲"有什么、去哪看"；具体怎么跑写在这里。合并上游时根 README
+  冲突一律保留我们的版本，上游介绍在首页末尾留一段摘要。
 - `docs/` 是 sphinx 文档树，有自己的 toctree 和风格；往里塞一份中文作业手册要连带动
   `index.rst`。
 - `examples/configs/README.md` 已经在管 recipe 目录的索引，两边职责不重叠。

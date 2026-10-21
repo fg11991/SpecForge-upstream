@@ -266,6 +266,7 @@ Common fields:
 | `training.grad_spike_ratio` | `10.0` | Control limit as a multiple (> 1) of the running geometric-mean gradient norm. Dimensionless so it transfers across datasets and learning rates, which the absolute norm does not. |
 | `training.grad_spike_warmup_steps` | `500` | Optimizer steps excluded from the estimate, so the large and highly variable norms of freshly initialized weights do not raise the limit. |
 | `training.optimizer_cpu_offload` | `false` | Keep the optimizer's FP32 master parameters and Adam state on CPU. |
+| `training.expert_parallel_size` | `1` | DSpark only. Shards the routed experts of an MoE draft (`DeepseekV4DSparkDraftModel`, or `DSparkDraftModel` with `num_experts > 0`) over this many ranks; the rest of the draft is replicated. An offline run needs a local draft config so the MoE layout can be checked, and the world size must be divisible by it times the sequence-parallel size. |
 | `training.attention_backend` | `flex_attention` | `eager`, `sdpa`, `flex_attention`, `fa`, or `usp`; the selected strategy must support it. |
 | `training.tp_size` | `1` | Online disaggregated consumers must keep it at 1; configure target TP on capture servers. Offline non-USP ranks consume disjoint data. |
 | `training.sp_ulysses_size` | `1` | Ulysses sequence-parallel factor for offline EAGLE3 USP. |

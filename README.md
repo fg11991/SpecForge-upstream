@@ -3,97 +3,207 @@
 
 [![documentation](https://img.shields.io/badge/📖-Documentation-red.svg?style=flat)](https://docs.sglang.ai/SpecForge/)
 [![SpecBundle](https://img.shields.io/badge/🤗%20SpecBundle-yellow.svg?style=flat)](https://huggingface.co/collections/lmsys/specbundle)
-[![DeepWiki](https://img.shields.io/badge/DeepWiki-SpecForge-blue.svg?logo=data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACwAAAAyCAYAAAAnWDnqAAAAAXNSR0IArs4c6QAAA05JREFUaEPtmUtyEzEQhtWTQyQLHNak2AB7ZnyXZMEjXMGeK/AIi+QuHrMnbChYY7MIh8g01fJoopFb0uhhEqqcbWTp06/uv1saEDv4O3n3dV60RfP947Mm9/SQc0ICFQgzfc4CYZoTPAswgSJCCUJUnAAoRHOAUOcATwbmVLWdGoH//PB8mnKqScAhsD0kYP3j/Yt5LPQe2KvcXmGvRHcDnpxfL2zOYJ1mFwrryWTz0advv1Ut4CJgf5uhDuDj5eUcAUoahrdY/56ebRWeraTjMt/00Sh3UDtjgHtQNHwcRGOC98BJEAEymycmYcWwOprTgcB6VZ5JK5TAJ+fXGLBm3FDAmn6oPPjR4rKCAoJCal2eAiQp2x0vxTPB3ALO2CRkwmDy5WohzBDwSEFKRwPbknEggCPB/imwrycgxX2NzoMCHhPkDwqYMr9tRcP5qNrMZHkVnOjRMWwLCcr8ohBVb1OMjxLwGCvjTikrsBOiA6fNyCrm8V1rP93iVPpwaE+gO0SsWmPiXB+jikdf6SizrT5qKasx5j8ABbHpFTx+vFXp9EnYQmLx02h1QTTrl6eDqxLnGjporxl3NL3agEvXdT0WmEost648sQOYAeJS9Q7bfUVoMGnjo4AZdUMQku50McDcMWcBPvr0SzbTAFDfvJqwLzgxwATnCgnp4wDl6Aa+Ax283gghmj+vj7feE2KBBRMW3FzOpLOADl0Isb5587h/U4gGvkt5v60Z1VLG8BhYjbzRwyQZemwAd6cCR5/XFWLYZRIMpX39AR0tjaGGiGzLVyhse5C9RKC6ai42ppWPKiBagOvaYk8lO7DajerabOZP46Lby5wKjw1HCRx7p9sVMOWGzb/vA1hwiWc6jm3MvQDTogQkiqIhJV0nBQBTU+3okKCFDy9WwferkHjtxib7t3xIUQtHxnIwtx4mpg26/HfwVNVDb4oI9RHmx5WGelRVlrtiw43zboCLaxv46AZeB3IlTkwouebTr1y2NjSpHz68WNFjHvupy3q8TFn3Hos2IAk4Ju5dCo8B3wP7VPr/FGaKiG+T+v+TQqIrOqMTL1VdWV1DdmcbO8KXBz6esmYWYKPwDL5b5FA1a0hwapHiom0r/cKaoqr+27/XcrS5UwSMbQAAAABJRU5ErkJggg==)](https://deepwiki.com/sgl-project/SpecForge)
-
 [![github badge](https://img.shields.io/badge/📃%20LMSYS-Blog-black.svg?style=flat)](https://lmsys.org/blog/2025-07-25-spec-forge/)
-[![slack badge](https://img.shields.io/badge/Slack-join-blueviolet?logo=slack&amp)](https://sgl-fru7574.slack.com/archives/C09784E3EN6)
 [![license](https://img.shields.io/badge/License-MIT%202.0-blue)](./LICENSE)
 
 </div>
 
-## 📍 Overview
+# SpecForge（DSpark 昇腾适配分支）
 
-SpecForge is an ecosystem project developed by the SGLang team. It is a framework for training speculative decoding models so that you can smoothly port them over to the SGLang serving framework to speed up your inference.
+本仓库是 [sgl-project/SpecForge](https://github.com/sgl-project/SpecForge) 的内部 fork。
+上游提供统一的投机解码草稿模型训练框架（EAGLE3 / P-EAGLE / DFlash / Domino / DSpark）；
+这里在它之上做的是 **DSpark 草稿模型在昇腾 NPU 上的训练与上机**：几个目标模型的适配、
+MoE 草稿与专家并行、多种 hidden 抓取后端、词表裁剪，以及一整套数据体检和导出工具。
 
-We have seen many open-source projects for speculative decoding, but most of them are not well-maintained or not directly compatible with SGLang. We prepared this project because we wish that the open-source community can enjoy a speculative decoding framework that is
-- regularly maintained by the SpecForge team: the code is runnable out-of-the-box
-- directly compatible with SGLang: there is no additional efforts for porting to SGLang
-- provides local offline and server-only online-disaggregated training through
-  one runtime, including the supported data, tensor, and sequence parallel
-  topologies
+- 上游基线：`e6440f0`（2026-08-10，sgl-project/SpecForge main）
+- 当前集成分支：**`1021_merged_qwen_dsv4`**，合并了下列分支，此后新工作默认从这里开：
 
+  | 分支 | 内容 |
+  | --- | --- |
+  | `1008_next_flash` | Qwen3.8-Flash-Next：hf / vLLM 抓取后端、MoE 草稿、MTP 热启动 |
+  | `0922_qwen3_8` | Qwen3.8-27B 适配；agent 轨迹蒸馏工具链、label-agreement 诊断 |
+  | `dsv4-moe-dspark-trainable` | DeepSeek-V4-Flash MoE DSpark 微调；`/v1/completions` 测试集构造 |
+  | `0917-dspark-trainable` | DeepSeek-V4-Flash DSpark wiki |
 
-Check out [**our documentation**](https://docs.sglang.ai/SpecForge/) to get started.
+- 推送目标：`origin`（fg11991/specforge），提交约定见 [CLAUDE.md](./CLAUDE.md)。
 
+---
 
-## 🔧 Supported Methods
+## 📊 模型适配状态
 
-Every method uses the same typed training entry point:
+| 目标模型 | 草稿 | 草稿 config | 训练配方 | 状态 |
+| --- | --- | --- | --- | --- |
+| **DeepSeek-V4-Flash** | 官方 MoE DSpark（3 stage × 256 专家，19.85B） | [`deepseek-v4-flash-dspark.json`](./configs/deepseek-v4-flash-dspark.json)、[`-block7`](./configs/deepseek-v4-flash-dspark-block7.json) | [`deepseek-v4-flash-dspark-offline-npu.yaml`](./examples/configs/deepseek-v4-flash-dspark-offline-npu.yaml) | ✅ 官方权重热启动 → EP8×DP8（8 机 64 卡）微调 → ModelSlim W8A8 → vLLM-Ascend 上机。430k 数据 6 epoch，领域集接受率 思考 60.9%→**67.9%**、非思考 69.4%→**72.0%**，通用集基本持平。[wiki](./my_docs/2026-09-18_DeepSeekV4-Flash_DSpark_昇腾微调适配_wiki.md) |
+| **Qwen3.6-27B** | dense DSpark，词表裁到 64k / 32k | 上游 `qwen3.6-27b-dspark.json` + `draft_vocab_size` | [`qwen3.6-27b-dspark-disaggregated.yaml`](./examples/configs/qwen3.6-27b-dspark-disaggregated.yaml) | ✅ 离线与 online（disaggregated）都在 tige 上跑通。[训练实践](./my_docs/2026-08-11_Qwen3.6-27B_DSpark_昇腾训练实践.md)、[online 稳定性治理](./my_docs/2026-08-17_DSpark_Online训练_稳定性治理.md) |
+| **Qwen3.8-27B** | dense DSpark（24/4 头、head_dim 256），可选 64k 词表 | [`qwen3.8-27b-dspark.json`](./configs/qwen3.8-27b-dspark.json)、[`-draftvocab64k`](./configs/qwen3.8-27b-dspark-draftvocab64k.json) | [`qwen3.8-27b-dspark-offline-npu.yaml`](./examples/configs/qwen3.8-27b-dspark-offline-npu.yaml) | ✅ 已训练；同分布 CoT 集 SpecAcc 53.0%、平均接受长度 4.71，与训练 τ 4.74 吻合。🔍 官方 CoT 集比 Qwen3.6 低约 10 个百分点，仍在排查（训推一致性和 label 质量已排除） |
+| **Qwen3.8-Flash-Next**（`qwen4_exp`） | MoE DSpark，512 专家（13.0B，EP）/ 64 专家（2.0B，DP） | [`-moe512.json`](./configs/qwen3.8-flash-next-dspark-moe512.json)、[`-moe64.json`](./configs/qwen3.8-flash-next-dspark-moe64.json) | [`qwen3.8-flash-next-dspark-offline-npu.yaml`](./examples/configs/qwen3.8-flash-next-dspark-offline-npu.yaml) | 🚧 代码适配和离线正确性测试已完成（A2 上用 hf 后端抓特征、从 MTP 层热启动），上机训练与接受率数据待补。[适配报告](./my_docs/2026-10-09_Qwen3.8-Flash-Next_DSpark_SpecForge适配报告.md) |
+| Qwen3-8B | dense DSpark，32k 词表 | [`qwen3-8b-dspark-draftvocab32k.json`](./configs/qwen3-8b-dspark-draftvocab32k.json) | [`qwen3-8b-dspark-draftvocab32k-offline.yaml`](./examples/configs/qwen3-8b-dspark-draftvocab32k-offline.yaml) | 词表裁剪的参考配方 |
+
+---
+
+## ✨ 相对上游新增的能力
+
+### 训练
+
+- **DSpark 词表裁剪（t2d / d2t）**：草稿 config 顶层加一行 `"draft_vocab_size": K` 即开启，不用重抓特征。
+  蒸馏损失和接受概率分别用两种教师分布：前者用裁剪后重新归一化的分布，后者用真实分布，
+  这样 `accept_probability` 仍等于服务端真实接受率。未裁剪路径保持与原来逐字节一致。
+- **MoE 草稿与专家并行**：`training.expert_parallel_size`，用于 DeepSeek-V4 DSpark 和 Qwen MoE 草稿（`qwen_moe.py`）；
+  EP 下优化器是精确的，状态常驻设备。
+- **DeepSeek-V4 专属开关**：`training.dspark_finetune_scope`（`freeze_routed_experts` /
+  `freeze_routed_experts_and_router`，冻结后只训 0.5B 非专家参数）。另外支持直接加载官方 checkpoint，包括 W8A8 格式。
+- **MTP 热启动**：[`scripts/warm_start_from_mtp.py`](./scripts/warm_start_from_mtp.py)
+  从目标模型自带的 MTP 层初始化 MoE 草稿（Flash-Next）。
+- **训练稳定性**：
+  - `training.grad_spike_skip`（`off` / `observe` / `on`）：梯度范数相对几何均值异常时直接丢弃这一步，而不是缩放；
+  - `training.adam_beta1/2`：稠密 DSpark 配方用 `beta2=0.95`。
+- **checkpoint**：
+  - `training.save_optimizer_state=false`：不存优化器状态，EP 下可省掉大头；
+  - `training.export_hf_on_save`：保存时顺手导出 HF 目录；
+  - `data.max_corrupt_offline_samples`：允许跳过少量损坏的特征文件。
+- **训练步数**：`max_steps` 超过固定数据实际能跑的步数时自动封顶，学习率调度也按封顶后的步数走。
+- 单步耗时剖析（`step_profile.py`），以及草稿从随机权重起训时的显式提示。
+
+### 特征抓取（`scripts/prepare_hidden_states.py`）
+
+- **三种后端**，用 `--target-backend` 选：
+  - `sglang`：默认；
+  - `hf`：用 Transformers 参考实现，单进程把层摊到整机，供 A2 上无推理引擎支持的目标使用；
+  - `vllm`：向已经在跑的 vLLM / vLLM-Ascend `extract_hidden_states` 服务要 hidden，本进程不占卡。
+- **多数据源，loss mask 各自独立**：`--data-path` 监督每一轮，`--last-turn-data-path` 只监督最后一轮（agent 轨迹）。
+- **增量补数据**：`--reserved-index-ranges` 保留旧特征，新样本填进空位，开跑前先扫目录、拒绝会污染结果的状态。
+- **DeepSeek-V4 渲染**：内置 vLLM 的 `deepseek_v4` encoder（[`encoding_dsv4.py`](./specforge/data/encoding_dsv4.py)），保证训练和 serving 的 token 流一致。
+- **聊天模板**：新增 `qwen3.8`、`deepseek-v4`。
+- 抓 DeepSeek-V4 的辅助 hidden。另外修了昇腾离线抓取和长 prompt 数据集流式读取的若干问题。
+
+### 数据与诊断工具（`scripts/`）
+
+| 用途 | 脚本 |
+| --- | --- |
+| 用目标模型重生成；agent 轨迹只重生成下一轮 assistant | `regenerate_train_data.py`（`--regen-last-turn`、`--tool-choice`、`--return-token-ids`） |
+| agent 轨迹切成逐轮 prompt / 评测蒸馏结果（工具调用合法性、退化、多遍一致性） | `build_agent_distill_prompts.py` / `evaluate_agent_distill.py` |
+| 训推渲染逐 token 一致性 | `check_chat_format_consistency.py`（`--last-turn`） |
+| 目标模型认不认这份语料（PPL、argmax 命中率 = 接受率天花板） | `probe_target_agreement.py` |
+| 训练 label 是否就是目标模型自己的 greedy 选择（按 CoT/NoCoT、区域、位置拆分） | `diagnose_label_agreement.py` |
+| 思维链字段规范化 / 过滤不可训练行 / 转预渲染文本 | `normalize_thinking_field.py` / `filter_trainable_conversations.py` / `convert_conversations_to_preformatted.py` |
+| 抓特征前估磁盘、顺手写出限长数据集 | `estimate_offline_storage.py`、`estimate_dspark_offline_storage.py` |
+| 特征目录体检 / 词表映射构建与覆盖率评估 | `scan_offline_feature_eligibility.py` / `build_vocab_mapping.py`、`evaluate_preformatted_vocab_mapping.py` |
+| DeepSeek-V4 `/v1/completions` 测试集 | `build_dsv4_completion_testset.py` |
+
+### 导出与上机（vLLM-Ascend）
+
+`prepare_dspark_serving_config.py`（改成 serving 认的架构名）→
+`export_dspark_ascend_w8a8.py`（BF16 → ModelSlim W8A8，DeepSeek-V4 必需）→
+`check_dspark_serving_names.py` / `diff_dspark_serving_config.py`（张量名、config 字段核对）→
+`compare_draft_to_official.py`（热启动到底生效没有）。另有 `audit_deepseek_v4_dspark_checkpoint.py`
+做官方 checkpoint 的只读审计，`probe_npu_fusion_attention.py` 验证 NPU 融合注意力能否替换 SDPA。
+
+---
+
+## 🚀 快速上手
+
+### 安装
 
 ```bash
-specforge train --config examples/configs/qwen3-8b-eagle3-disaggregated.yaml
+uv venv -p 3.11 && source .venv/bin/activate
+uv pip install -v . --prerelease=allow
 ```
 
-The typed `deployment.trainer` topology self-launches trainer DP and EAGLE3
-offline USP process groups. A single-node disaggregated config also supervises
-its SpecForge producer and consumer; Mooncake and SGLang remain externally
-managed services, and online target parallelism belongs to SGLang. There are no
-method-specific Python training entry points.
+昇腾上先装与 CANN 匹配的 `torch` / `torch_npu`，再装本仓库（必要时加 `--no-deps`）。
+`hf` 抓取后端读 Flash-Next 需要 `transformers>=5.16.1`。其余平台说明见
+[安装文档](./docs/get_started/installation.md)。
 
-| Method | Description | Example config | Optimization |
-| --- | --- | --- | --- |
-| **[EAGLE3](https://arxiv.org/abs/2503.01840)** | Feature-based autoregressive drafting | [Online](./examples/configs/qwen3-8b-eagle3-disaggregated.yaml) / [Offline](./examples/configs/qwen3-8b-eagle3-offline.yaml) / [Disaggregated offline](./examples/configs/qwen3-8b-eagle3-offline-disaggregated.yaml) | [LK loss](https://arxiv.org/pdf/2602.23881) |
-| **[P-EAGLE](https://arxiv.org/abs/2602.01469)** | Parallel EAGLE | [Online](./examples/configs/qwen3-8b-peagle-disaggregated.yaml) | — |
-| **EAGLE3.1** | Feature-based autoregressive drafting with attention drift | [Online](./examples/configs/qwen3-30b-a3b-eagle3.1-online.yaml) | — |
-| **[DFlash](https://arxiv.org/abs/2602.06036)** | Block-parallel drafting | [Online](./examples/configs/qwen3-8b-dflash-online.yaml) / [Disaggregated](./examples/configs/qwen3-8b-dflash-disaggregated.yaml) | [D-PACE](https://arxiv.org/abs/2605.18810) |
-| **[Domino](https://arxiv.org/html/2605.29707v1)** | DFlash with GRU logit correction | [Online](./examples/configs/qwen3-8b-domino-online.yaml) / [Disaggregated](./examples/configs/qwen3-8b-domino-disaggregated.yaml) | — |
-| **[DSpark](https://arxiv.org/abs/2607.05147)** | Confidence-Scheduled Semi-Autoregressive Generation | [Disaggregated](./examples/configs/qwen3-4b-dspark-disaggregated.yaml) | — |
+### 全链路（以离线 DSpark 为例）
 
-See the [training guide](./docs/basic_usage/training.md) for the supported
-method/topology matrix and the
-[disaggregated guide](./docs/basic_usage/disaggregated_training.md) for the
-online/offline launch workflows. Unsupported combinations are rejected during
-config validation or run assembly instead of falling back to an older trainer.
+```bash
+# 1. 过滤：只留截断后仍有相邻两个可训练 token 的行（DSpark 锚点下限）
+python scripts/filter_trainable_conversations.py \
+  --input-path train.jsonl --output-path train_4096.jsonl \
+  --tokenizer-path /path/to/target --chat-template qwen3.8 --max-length 4096
 
+# 2. 抓特征（模板、max-length 必须和训练配方一致）
+torchrun --standalone --nproc_per_node 8 scripts/prepare_hidden_states.py \
+  --strategy dspark --target-model-path /path/to/target \
+  --draft-model-config configs/qwen3.8-27b-dspark.json \
+  --data-path train_4096.jsonl --output-path ./cache/hidden_states/run1 \
+  --chat-template qwen3.8 --max-length 4096 --tp-size 8 \
+  --sglang-attention-backend ascend --skip-vocab-mapping --minimum-valid-tokens 10
 
-## 🚀 Accelerate with SpecBundle
+# 3. 训练：机器相关的字段一律用点号 override，不改 YAML
+specforge train -c examples/configs/qwen3.8-27b-dspark-offline-npu.yaml --plan   # 先看进程编排
+specforge train -c examples/configs/qwen3.8-27b-dspark-offline-npu.yaml \
+  model.target_model_path=/path/to/target \
+  data.hidden_states_path=./cache/hidden_states/run1 \
+  output_dir=outputs/run1
 
-SpecBundle is a collection of production-grade speculative decoding models that are released by the SpecForge team and our industry partners. They provide higher acceptance rate compared to the existing open-source checkpoints over a wide range of domains. Together with SGLang, you can experience up to 4x speedup for inference. Check out our resources below:
+# 4. 导出
+specforge export --to hf --checkpoint outputs/run1/<ckpt> \
+  --draft-config configs/qwen3.8-27b-dspark.json --output-dir outputs/run1/hf
+```
 
+每一步的参数分组、必须对齐的字段和常见坑见 **[scripts/README.md](./scripts/README.md)**，上机前务必过一遍。
+建议在仓库根目录为每条产品线留自己的 `*_prepare_hidden.sh` / `*_train.sh` 封装，这些文件不进 git。
 
-| Item | Link |
+---
+
+## 📚 文档导航
+
+| 文档 | 内容 |
 | --- | --- |
-| 📝 Documentation | [Link](https://docs.sglang.io/SpecForge/community_resources/specbundle.html) |
-| 📊 Performance Dashboard | [Link](https://docs.sglang.io/SpecForge/SpecBundle/index.html) |
-| 🤗 Hugging Face Collection | [Link](https://huggingface.co/collections/lmsys/specbundle) |
+| [scripts/README.md](./scripts/README.md) | **作业手册**：抓特征 → 裁词表 → 训练 → 导出上机的完整流程、每个脚本的用途 |
+| [examples/configs/README.md](./examples/configs/README.md) | 训练配方索引与命名规则，各目标模型配方的说明 |
+| [docs/basic_usage/training.md](./docs/basic_usage/training.md) | 训练配置字段全集、方法 / 拓扑支持矩阵 |
+| [docs/basic_usage/data_preparation.md](./docs/basic_usage/data_preparation.md) | 数据准备 |
+| [scripts/gates/README.md](./scripts/gates/README.md) | 单样本过拟合端到端闸门 |
+| [`my_docs/`](./my_docs) | 每次适配的过程记录与结论，按日期命名 |
 
+`my_docs/` 里按主题挑重点：
 
-## 🎉 News
-- [2026-08] 🎉 Released SpecBundle (phase 2) and SpecForge v0.3.0. Check out our blog at [LMSYS.org](https://www.lmsys.org/blog/2026-08-04-specforge-v0-3)
-- [2026-07] 🚀 Day0 supported two flagship dspark draft model, [Inklink](https://huggingface.co/RadixArk/Inkling-DSpark-Preview) and [Kimi-K3](https://huggingface.co/RadixArk/Kimi-K3-DSpark).
-- [2026-07] 🔥 Supported full disaggregation of training and inference in online training.
-- [2026-07] 🔥 Added DSpark online training for DFlash draft models.
-- [2026-06] 🔥 Added D-PACE as an optional loss for DFlash training.
-- [2026-06] 🔥 Added Domino online training for DFlash draft models.
-- [2026-01] 🔥 Added DFlash block-parallel online training with SGLang serving support.
-- [2025-12] 🎉 Released SpecBundle (phase 1) and SpecForge v0.2.0. Check out our blog at [LMSYS.org](https://lmsys.org/blog/2025-12-23-spec-bundle-phase-1/)
-- [2025-08] 🔔 SpecForge is listed as a [flagship project](https://lmsys.org/about/) in LMSYS. Congratulations to the SpecForge team!
-- [2025-08] 🔥 SpecForge powered the Eagle3 draft model for GPT-OSS. Check out the blog at [LMSYS.org](https://lmsys.org/blog/2025-08-27-gpt-oss/)
-- [2025-07] 🔥 SpecForge is released together with Llama4-Eagle3 checkpoints. Check out our blog at [LMSYS.org](https://lmsys.org/blog/2025-07-25-spec-forge/)
+- **DSpark 词表裁剪**：[端到端适配总结](./my_docs/2026-08-05_DSpark_VocabMapping_端到端适配总结.md)
+- **Qwen3.6-27B**：[昇腾训练实践](./my_docs/2026-08-11_Qwen3.6-27B_DSpark_昇腾训练实践.md)、[训推一致性校验](./my_docs/2026-08-24_Qwen3.6-27B_DSpark_训推一致性校验.md)
+- **DSpark online 训练**：[NPU 可行性](./my_docs/2026-08-10_DSpark_Online训练_NPU可行性与验证方案.md)、[tige 多节点实录](./my_docs/2026-08-13_DSpark_Online训练_tige多节点上机实录.md)、[稳定性治理](./my_docs/2026-08-17_DSpark_Online训练_稳定性治理.md)
+- **DeepSeek-V4-Flash**：
+  - [跨团队 wiki](./my_docs/2026-09-18_DeepSeekV4-Flash_DSpark_昇腾微调适配_wiki.md)
+  - [微调适配合集（09-10 ~ 09-15）](./my_docs/2026-09-15_DeepSeekV4_DSpark微调适配/README.md)
+  - [锚点 hidden 泄漏定位](./my_docs/2026-09-18_DeepSeekV4_DSpark_微调掉点定位_锚点hidden泄漏.md)
+  - [vLLM-Ascend serving 核验](./my_docs/2026-09-01_DeepSeekV4_DSpark_vLLM-Ascend_serving核验与上机方案.md)
+- **Qwen3.8-Flash-Next**：[SpecForge 适配报告](./my_docs/2026-10-09_Qwen3.8-Flash-Next_DSpark_SpecForge适配报告.md)、[vLLM 抓取接入记录](./my_docs/2026-10-13_Qwen3.8-Flash-Next_vLLM抓取接入SpecForge记录.md)
+- **上游合并**：[0812 上游合入总结](./my_docs/2026-08-12_0812_upstream_全量合入总结与风险评估.md)
 
-## ✨ Acknowledgements
+---
 
-<img src="./assets/acknowledgements.png" alt="acknowledgements"></img>
+## 🧪 测试
 
-We would like to express our sincere gratitude to the official EAGLE team, especially Hongyang Zhang and Yuhui Li, for their invaluable contributions and support. Our thanks also go to the NVIDIA team—particularly Avery H and Izzy Putterman—and to the Google team, especially Ying Wang, for their insightful discussions and generous assistance throughout the project.
+```bash
+python -m pytest tests
+```
 
-We are especially grateful to Meituan for their strong backing and meaningful contributions, which played a vital role in driving this project forward.
+在没有 CUDA、没装 sglang 的机器上（比如 macOS），有 11 个测试文件收集不到，
+另有 30 多个用例因为缺 CUDA、triton、tiktoken 失败，这些都属于环境问题。
+判断某个改动有没有引入回归，应该对比改动前后的失败列表，而不是看失败总数。
 
-This project has also been inspired by many outstanding open-source projects from the LLM community, including [EAGLE](https://github.com/SafeAILab/EAGLE), [BaldEagle](https://github.com/NickL77/BaldEagle), and [TensorRT-Model-Optimizer](https://github.com/NVIDIA/TensorRT-Model-Optimizer) and others. Their contributions and shared knowledge have greatly benefited our work.
+---
 
-## 💡 Special Thanks to Voltage Park
+## 🔧 上游 SpecForge 简介
 
-We would like to extend our sincere thanks to [Voltage Park](https://www.voltagepark.com/), our official infrastructure partner. As part of a formal collaboration with the SGLang team, Voltage Park provided critical GPU resources that empowered us to train and evaluate large-scale speculative decoding models efficiently and reliably. This partnership was instrumental in making SpecForge possible. We deeply appreciate Voltage Park’s mission to make cutting-edge AI infrastructure more accessible, and we look forward to continued collaboration as we push the boundaries of open-source LLM serving and optimization.
+SpecForge 是 SGLang 团队的投机解码训练框架，训练出的草稿模型可以直接用 SGLang 服务。
+所有方法共用一个入口 `specforge train --config <recipe>.yaml`，在同一套运行时里支持本地离线训练和 server-only 的 online 分离式训练。
+
+| 方法 | 说明 | 示例配方 |
+| --- | --- | --- |
+| **[EAGLE3](https://arxiv.org/abs/2503.01840)** | 基于特征的自回归草稿；可选 [LK loss](https://arxiv.org/pdf/2602.23881) | [Online](./examples/configs/qwen3-8b-eagle3-disaggregated.yaml) / [Offline](./examples/configs/qwen3-8b-eagle3-offline.yaml) |
+| **[P-EAGLE](https://arxiv.org/abs/2602.01469)** | 并行 EAGLE | [Online](./examples/configs/qwen3-8b-peagle-disaggregated.yaml) |
+| **EAGLE3.1** | 带 attention drift 的 EAGLE3 | [Online](./examples/configs/qwen3-30b-a3b-eagle3.1-online.yaml) |
+| **[DFlash](https://arxiv.org/abs/2602.06036)** | 块并行草稿；可选 [D-PACE](https://arxiv.org/abs/2605.18810) | [Online](./examples/configs/qwen3-8b-dflash-online.yaml) / [Disaggregated](./examples/configs/qwen3-8b-dflash-disaggregated.yaml) |
+| **[Domino](https://arxiv.org/html/2605.29707v1)** | DFlash + GRU logit 修正 | [Online](./examples/configs/qwen3-8b-domino-online.yaml) / [Disaggregated](./examples/configs/qwen3-8b-domino-disaggregated.yaml) |
+| **[DSpark](https://arxiv.org/abs/2607.05147)** | 置信度调度的半自回归块生成 | [Disaggregated](./examples/configs/qwen3-4b-dspark-disaggregated.yaml) |
+
+上游的文档、新闻与 SpecBundle 见 [上游仓库](https://github.com/sgl-project/SpecForge) 和
+[官方文档](https://docs.sglang.ai/SpecForge/)。
+
+## 致谢
+
+感谢 SGLang / SpecForge 团队，以及上游 README 中致谢的 EAGLE 团队、NVIDIA、Google、美团与 Voltage Park。
 
 ## 📃 Citation
 
