@@ -35,7 +35,7 @@ MoE 草稿与专家并行、多种 hidden 抓取后端、词表裁剪，以及�
 | --- | --- | --- | --- | --- |
 | **DeepSeek-V4-Flash** | 官方 MoE DSpark（3 stage × 256 专家，19.85B） | [`deepseek-v4-flash-dspark.json`](./configs/deepseek-v4-flash-dspark.json)、[`-block7`](./configs/deepseek-v4-flash-dspark-block7.json) | [`deepseek-v4-flash-dspark-offline-npu.yaml`](./examples/configs/deepseek-v4-flash-dspark-offline-npu.yaml) | ✅ 官方权重热启动 → EP8×DP8（8 机 64 卡）微调 → ModelSlim W8A8 → vLLM-Ascend 上机。430k 数据 6 epoch，领域集接受率 思考 60.9%→**67.9%**、非思考 69.4%→**72.0%**，通用集基本持平。[wiki](./my_docs/2026-09-18_DeepSeekV4-Flash_DSpark_昇腾微调适配_wiki.md) |
 | **Qwen3.6-27B** | dense DSpark，词表裁到 64k / 32k | 上游 `qwen3.6-27b-dspark.json` + `draft_vocab_size` | [`qwen3.6-27b-dspark-disaggregated.yaml`](./examples/configs/qwen3.6-27b-dspark-disaggregated.yaml) | ✅ 离线与 online（disaggregated）都在 tige 上跑通。[训练实践](./my_docs/2026-08-11_Qwen3.6-27B_DSpark_昇腾训练实践.md)、[online 稳定性治理](./my_docs/2026-08-17_DSpark_Online训练_稳定性治理.md) |
-| **Qwen3.8-27B** | dense DSpark（24/4 头、head_dim 256），可选 64k 词表 | [`qwen3.8-27b-dspark.json`](./configs/qwen3.8-27b-dspark.json)、[`-draftvocab64k`](./configs/qwen3.8-27b-dspark-draftvocab64k.json) | [`qwen3.8-27b-dspark-offline-npu.yaml`](./examples/configs/qwen3.8-27b-dspark-offline-npu.yaml) | ✅ 已训练；同分布 CoT 集 SpecAcc 53.0%、平均接受长度 4.71，与训练 τ 4.74 吻合。🔍 官方 CoT 集比 Qwen3.6 低约 10 个百分点，仍在排查（训推一致性和 label 质量已排除） |
+| **Qwen3.8-27B** | dense DSpark（24/4 头、head_dim 256），可选 64k 词表 | [`qwen3.8-27b-dspark.json`](./configs/qwen3.8-27b-dspark.json)、[`-draftvocab64k`](./configs/qwen3.8-27b-dspark-draftvocab64k.json) | [`qwen3.8-27b-dspark-offline-npu.yaml`](./examples/configs/qwen3.8-27b-dspark-offline-npu.yaml) | ✅ 已训练；同分布 CoT 集 SpecAcc 53.0%、平均接受长度 4.71，与训练 τ 4.74 吻合（来源：2026-10-14 实测，训练分布 100 条 CoT prompt、step60000 checkpoint、vLLM-Ascend 温度 0，尚未成文）。🔍 官方 CoT 集比 Qwen3.6 低约 10 个百分点，仍在排查（训推一致性和 label 质量已排除） |
 | **Qwen3.8-Flash-Next**（`qwen4_exp`） | MoE DSpark，512 专家（13.0B，EP）/ 64 专家（2.0B，DP） | [`-moe512.json`](./configs/qwen3.8-flash-next-dspark-moe512.json)、[`-moe64.json`](./configs/qwen3.8-flash-next-dspark-moe64.json) | [`qwen3.8-flash-next-dspark-offline-npu.yaml`](./examples/configs/qwen3.8-flash-next-dspark-offline-npu.yaml) | 🚧 代码适配和离线正确性测试已完成（A2 上用 hf 后端抓特征、从 MTP 层热启动），上机训练与接受率数据待补。[适配报告](./my_docs/2026-10-09_Qwen3.8-Flash-Next_DSpark_SpecForge适配报告.md) |
 | Qwen3-8B | dense DSpark，32k 词表 | [`qwen3-8b-dspark-draftvocab32k.json`](./configs/qwen3-8b-dspark-draftvocab32k.json) | [`qwen3-8b-dspark-draftvocab32k-offline.yaml`](./examples/configs/qwen3-8b-dspark-draftvocab32k-offline.yaml) | 词表裁剪的参考配方 |
 
@@ -83,7 +83,7 @@ MoE 草稿与专家并行、多种 hidden 抓取后端、词表裁剪，以及�
 | 用目标模型重生成；agent 轨迹只重生成下一轮 assistant | `regenerate_train_data.py`（`--regen-last-turn`、`--tool-choice`、`--return-token-ids`） |
 | agent 轨迹切成逐轮 prompt / 评测蒸馏结果（工具调用合法性、退化、多遍一致性） | `build_agent_distill_prompts.py` / `evaluate_agent_distill.py` |
 | 训推渲染逐 token 一致性 | `check_chat_format_consistency.py`（`--last-turn`） |
-| 目标模型认不认这份语料（PPL、argmax 命中率 = 接受率天花板） | `probe_target_agreement.py` |
+| 目标模型认不认这份语料（PPL、语料 token 与目标 argmax 的一致率；偏低说明语料不是目标自己写的） | `probe_target_agreement.py` |
 | 训练 label 是否就是目标模型自己的 greedy 选择（按 CoT/NoCoT、区域、位置拆分） | `diagnose_label_agreement.py` |
 | 思维链字段规范化 / 过滤不可训练行 / 转预渲染文本 | `normalize_thinking_field.py` / `filter_trainable_conversations.py` / `convert_conversations_to_preformatted.py` |
 | 抓特征前估磁盘、顺手写出限长数据集 | `estimate_offline_storage.py`、`estimate_dspark_offline_storage.py` |
@@ -178,8 +178,16 @@ specforge export --to hf --checkpoint outputs/run1/<ckpt> \
 python -m pytest tests
 ```
 
-在没有 CUDA、没装 sglang 的机器上（比如 macOS），有 11 个测试文件收集不到，
-另有 30 多个用例因为缺 CUDA、triton、tiktoken 失败，这些都属于环境问题。
+在没有 CUDA、没装 sglang 的机器上（比如 macOS），有 11 个测试文件因缺 sglang / triton /
+yunchang 收集不到，另有二十多个用例因缺 CUDA、tiktoken、torchvision 失败，这些是环境问题。
+
+此外有 10 个失败是**测试或代码本身的老问题**，与环境无关，1008 / 0922 分支上同样存在：
+
+- `test_model_loading.py::TargetHeadOnlyLoadingTest` 4 个：测试配置 `hidden_size=4` 却用默认 32 个 attention head，新版 transformers 拒绝构造；
+- `test_npu_portability.py::test_npu_init_uses_hccl_binding_and_npu_meshes`：mesh 断言仍是旧的二维形状；
+- `test_dspark_vocab_mapping.py::test_reinstalling_a_mapping_invalidates_the_cached_head`：调用 `_pruned_head_state()` 漏传 `weight`；
+- `test_schema.py` 2 个、`test_composition.py::test_disaggregated_vocab_mapping_is_provider_owned`、`test_example_draft_config_wiring.py` 1 个：断言与当前的校验规则 / 配方清单不一致。
+
 判断某个改动有没有引入回归，应该对比改动前后的失败列表，而不是看失败总数。
 
 ---
