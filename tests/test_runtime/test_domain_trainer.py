@@ -34,6 +34,12 @@ class DomainTrainerWiringTest(unittest.TestCase):
         tp_size=1,
         sp_ulysses_size=1,
         sp_ring_size=1,
+        batch_size=2,
+        accumulation_steps=3,
+        num_epochs=1,
+        max_steps=None,
+        total_steps=None,
+        optimizer_factory="OPT",
     ):
         import specforge.training.trainer as tr
 
@@ -138,14 +144,14 @@ class DomainTrainerWiringTest(unittest.TestCase):
                 ref_source=ref_source,
                 model=model,
                 target_head="HEAD",
-                optimizer_factory="OPT",
+                optimizer_factory=optimizer_factory,
                 run_id="run",
                 output_dir="/out",
-                batch_size=2,
-                accumulation_steps=3,
-                num_epochs=1,
-                max_steps=None,
-                total_steps=None,
+                batch_size=batch_size,
+                accumulation_steps=accumulation_steps,
+                num_epochs=num_epochs,
+                max_steps=max_steps,
+                total_steps=total_steps,
                 save_interval=0,
                 logger=None,
                 log_interval=50,
@@ -160,6 +166,52 @@ class DomainTrainerWiringTest(unittest.TestCase):
                 sp_ring_size=sp_ring_size,
             )
         return trainer, cap, dfc_calls, model
+
+    def test_configured_optimizer_uses_the_resolved_training_horizon(self):
+        from specforge.config import TrainingConfig
+        from specforge.training.assembly import _ConfiguredOptimizerFactory
+
+        # Fixed refs are already sharded: 159744 global samples / 64 ranks = 2496.
+        cases = [
+            (2496, 35808, None, 14976, 14976),
+            (5968, 79850, None, 35808, 35808),
+            (2496, 1000, None, 1000, 1000),
+            (2496, 14976, None, 14976, 14976),
+            (2496, None, None, None, 14976),
+            (2496, 35808, 20000, 14976, 20000),
+            (None, 1000, None, 1000, 1000),
+        ]
+        for samples, requested, explicit_total, expected_cap, expected_horizon in cases:
+            with self.subTest(
+                samples=samples, max_steps=requested, total=explicit_total
+            ):
+                config = SimpleNamespace(
+                    training=TrainingConfig(
+                        max_steps=requested, total_steps=explicit_total
+                    )
+                )
+                factory = _ConfiguredOptimizerFactory(config)
+                source = (
+                    {"refs": list(range(samples))}
+                    if samples is not None
+                    else {"queue": "QUEUE"}
+                )
+                trainer, cap, _, _ = self._build(
+                    source,
+                    batch_size=1,
+                    accumulation_steps=1,
+                    num_epochs=6,
+                    max_steps=requested,
+                    total_steps=explicit_total,
+                    optimizer_factory=factory,
+                )
+                self.assertEqual(trainer.max_steps, expected_cap)
+                self.assertEqual(cap["ctrl_kw"]["total_steps"], expected_horizon)
+                with mock.patch("specforge.optimizer.BF16Optimizer") as optimizer:
+                    factory("DRAFT")
+                self.assertEqual(
+                    optimizer.call_args.kwargs["total_steps"], expected_horizon
+                )
 
     def test_offline_wiring_matches_assemble_trainer(self):
         try:
@@ -187,7 +239,12 @@ class DomainTrainerWiringTest(unittest.TestCase):
         self.assertIsNone(cap["ctrl_kw"]["ack_fn"])
         self.assertEqual(
             cap["parallel_kw"],
-            {"tp_size": 1, "sp_ulysses_size": 1, "sp_ring_size": 1},
+            {
+                "tp_size": 1,
+                "expert_parallel_size": 1,
+                "sp_ulysses_size": 1,
+                "sp_ring_size": 1,
+            },
         )
 
         # run identity rides the shared checkpoint payload, validated on resume
@@ -200,6 +257,7 @@ class DomainTrainerWiringTest(unittest.TestCase):
                 "num_epochs": 1,
                 "effective_total_steps": 1,
                 "tp_size": 1,
+                "expert_parallel_size": 1,
                 "sp_ulysses_size": 1,
                 "sp_ring_size": 1,
             },

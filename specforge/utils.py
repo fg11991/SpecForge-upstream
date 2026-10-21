@@ -264,8 +264,8 @@ def safe_conversations_generator(file_path, file_identity=None, is_preformatted=
 
                     cleaned_convs.append(new_msg)
 
-                # Build result with conversations
-                result = {"conversations": cleaned_convs}
+                # Keep Arrow columns consistent when tools are optional.
+                result = {"conversations": cleaned_convs, "tools": "[]"}
 
                 # Preserve 'tools' field if present
                 if "tools" in row:
@@ -291,7 +291,7 @@ def safe_conversations_generator(file_path, file_identity=None, is_preformatted=
                             # Primitive type, keep as-is
                             result["tools"] = tools
                     else:
-                        result["tools"] = []
+                        result["tools"] = "[]"
 
                 yield result
 

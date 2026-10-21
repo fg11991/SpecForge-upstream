@@ -257,7 +257,9 @@ def build_model_bundle(cfg: Config, *, algorithm: AlgorithmRegistration) -> Mode
 class _ConfiguredOptimizerFactory:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
-        self.total_steps = cfg.training.total_steps or cfg.training.max_steps
+        # Trainer may cap max_steps to the finite dataset's optimizer steps.
+        # Bind that fallback only after Trainer resolves the actual horizon.
+        self.total_steps = cfg.training.total_steps
 
     def configure_total_steps(self, total_steps: int) -> None:
         if self.total_steps is None:

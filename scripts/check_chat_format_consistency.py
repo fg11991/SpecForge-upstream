@@ -25,6 +25,15 @@ Usage::
         --chat-template qwen3.5 --max-length 4096
 
     python scripts/check_chat_format_consistency.py ... --show --record 0
+
+``--last-turn``
+    For agent rows written by ``regenerate_train_data.py --regen-last-turn``:
+    the serving prompt is every message but the last (with the row's
+    ``tools``), only the last assistant turn is supervised, and a row that
+    carries ``regen_token_ids`` (``--return-token-ids``) is compared against
+    the exact tokens vLLM prefilled and sampled rather than a reconstruction::
+
+    python scripts/check_chat_format_consistency.py ... --last-turn --show --record 0
 """
 
 from __future__ import annotations
@@ -83,6 +92,15 @@ HAZARDS = {
         "content holds a <think> that the split will discard along with "
         "everything before it"
     ),
+    "tool_call_python_literal": (
+        "a supervised tool call has a true/false/null argument: the template "
+        "renders scalars with |string, i.e. True/False/None, not the JSON the "
+        "target wrote"
+    ),
+    "token_ids_mismatch": (
+        "the training tokens differ from the regen_token_ids the server "
+        "returned (prompt + completion)"
+    ),
     "content_needs_trim": (
         "content has leading/trailing whitespace that the template's |trim "
         "removes; harmless but the raw text is not what gets tokenized"
@@ -103,6 +121,14 @@ def parse_args() -> argparse.Namespace:
         "--conversations-key",
         default="conversations",
         help="the field holding the message list",
+    )
+    parser.add_argument(
+        "--last-turn",
+        action="store_true",
+        help=(
+            "rows from regenerate_train_data.py --regen-last-turn: supervise "
+            "and check the last assistant turn only"
+        ),
     )
     return parser.parse_args()
 
@@ -126,21 +152,52 @@ def build_parser(tokenizer, template_name: str):
     return parser_class(tokenizer, template), template
 
 
-def render_training_text(parser, messages: List[Dict[str, Any]]) -> str:
+def record_tools(record: Dict[str, Any]) -> List[Dict[str, Any]] | None:
+    """The row's tool schemas, as the training loader hands them to the parser."""
+    tools = record.get("tools")
+    if isinstance(tools, str):
+        tools = json.loads(tools) if tools.strip() else None
+    return tools or None
+
+
+def render_training_text(
+    parser, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]] | None = None
+) -> str:
     """Reproduce the exact string GeneralParser.parse tokenizes."""
     prepared = [parser._sanitize_message(parser._normalize_message(m)) for m in messages]
     kwargs = {}
     if parser.chat_template.enable_thinking:
         kwargs["enable_thinking"] = True
-    return parser.apply_chat_template(prepared, tool=None, **kwargs)
+    return parser.apply_chat_template(prepared, tool=tools, **kwargs)
 
 
-def classify(messages: List[Dict[str, Any]], rendered: str, parser) -> List[str]:
+def has_python_literal_argument(message: Dict[str, Any]) -> bool:
+    tool_calls = message.get("tool_calls")
+    if isinstance(tool_calls, str):
+        tool_calls = json.loads(tool_calls)
+    for call in tool_calls or []:
+        arguments = (call.get("function") or {}).get("arguments") or {}
+        if isinstance(arguments, str):
+            arguments = json.loads(arguments) if arguments.strip() else {}
+        if any(value is None or isinstance(value, bool) for value in arguments.values()):
+            return True
+    return False
+
+
+def classify(
+    messages: List[Dict[str, Any]], rendered: str, parser, last_turn: bool = False
+) -> List[str]:
     found = []
     assistants = [m for m in messages if m.get("role") in ("assistant", "gpt")]
-    if len(assistants) > 1:
+    if last_turn:
+        # The prefix is the prompt the target was given, so only the turn it
+        # wrote can disagree with what it would decode.
+        assistants = assistants[-1:]
+    elif len(assistants) > 1:
         found.append("multi_turn_history_dropped")
     for message in assistants:
+        if has_python_literal_argument(message):
+            found.append("tool_call_python_literal")
         content = message.get("content") or message.get("value") or ""
         reasoning = message.get("reasoning_content")
         if isinstance(reasoning, str) and not reasoning.strip():
@@ -250,6 +307,130 @@ def show_record(tokenizer, parser, template, record, key: str, max_length: int) 
             )
 
 
+def first_divergence(left: List[int], right: List[int]) -> int | None:
+    common = min(len(left), len(right))
+    return next((i for i in range(common) if left[i] != right[i]), None)
+
+
+def last_turn_streams(
+    tokenizer, parser, record: Dict[str, Any], key: str, max_length: int
+) -> Dict[str, Any]:
+    """Tokenize a --regen-last-turn row both ways.
+
+    ``expected_ids`` is what serving actually ran -- the server's own
+    ``regen_token_ids`` when the row has them -- and ``None`` otherwise, since
+    a structured tool call cannot be turned back into the target's raw text
+    without the very template under test.
+    """
+    messages = record[key]
+    tools = record_tools(record)
+    input_ids, loss_mask = parser.parse(
+        messages, max_length, train_only_last_turn=True, tool=tools or []
+    )
+    prepared = [parser._sanitize_message(parser._normalize_message(m)) for m in messages]
+    reasoning = prepared[-1].get("reasoning_content")
+    serving_prompt = tokenizer.apply_chat_template(
+        prepared[:-1],
+        tools=tools,
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=isinstance(reasoning, str) and bool(reasoning.strip()),
+    )
+    prompt_ids = tokenizer(serving_prompt, add_special_tokens=False).input_ids
+    regen = record.get("regen_token_ids") or {}
+    expected_ids = None
+    if isinstance(regen.get("prompt"), list) and isinstance(regen.get("completion"), list):
+        expected_ids = list(regen["prompt"]) + list(regen["completion"])
+    return {
+        "messages": messages,
+        "tools": tools,
+        "train_ids": input_ids.tolist(),
+        "loss_mask": loss_mask.tolist(),
+        "serving_prompt": serving_prompt,
+        "prompt_ids": prompt_ids,
+        "server_prompt_ids": regen.get("prompt"),
+        "expected_ids": expected_ids,
+    }
+
+
+def token_ids_mismatch(streams: Dict[str, Any]) -> bool:
+    expected, train = streams["expected_ids"], streams["train_ids"]
+    if expected is None:
+        return False
+    # Training closes the turn with "<|im_end|>\n"; the server stops at the
+    # end-of-turn token, so the train stream may run one token longer.
+    return len(train) < len(expected) or first_divergence(train, expected) is not None
+
+
+def show_last_turn_record(tokenizer, parser, record, key: str, max_length: int) -> None:
+    streams = last_turn_streams(tokenizer, parser, record, key, max_length)
+    train_ids, loss_mask = streams["train_ids"], streams["loss_mask"]
+    rendered = render_training_text(parser, streams["messages"], streams["tools"])
+    decode = lambda ids: tokenizer.decode(ids)  # noqa: E731
+
+    print("=" * 78)
+    print("TRAINING TEXT  (apply_chat_template with the row's tools)")
+    print("=" * 78)
+    print(repr(rendered))
+    masked = [i for i, flag in enumerate(loss_mask) if flag]
+    print(f"\ntokens = {len(train_ids)}  loss tokens = {len(masked)}")
+    if masked:
+        contiguous = masked == list(range(masked[0], masked[-1] + 1))
+        print(f"supervised span = [{masked[0]}, {masked[-1]}]  contiguous = {contiguous}")
+        print(f"supervised text = {decode(train_ids[masked[0]:masked[-1] + 1])!r}")
+
+    print("\n" + "=" * 78)
+    print("SERVING PROMPT  (every message but the last, add_generation_prompt=True)")
+    print("=" * 78)
+    print(repr(streams["serving_prompt"]))
+    prompt_ids = streams["prompt_ids"]
+    divergence = first_divergence(train_ids, prompt_ids)
+    print(f"\nlen(prompt) = {len(prompt_ids)}")
+    if divergence is None and len(train_ids) >= len(prompt_ids):
+        print("training tokens start with the serving prompt")
+    else:
+        print(f"training tokens leave the serving prompt at index {divergence}")
+    if masked:
+        offset = masked[0] - len(prompt_ids)
+        print(
+            f"loss mask starts {offset:+d} tokens from the end of the prompt "
+            "(0 = exactly where the target starts writing)"
+        )
+
+    server_prompt = streams["server_prompt_ids"]
+    if server_prompt is None:
+        print(
+            "\nno regen_token_ids on this row: the completion cannot be checked "
+            "token by token (regenerate with --return-token-ids)"
+        )
+        return
+    print("\n" + "=" * 78)
+    print("TOKEN DIFF  train vs regen_token_ids (what the server ran)")
+    print("=" * 78)
+    local = first_divergence(prompt_ids, server_prompt)
+    if local is None and len(prompt_ids) == len(server_prompt):
+        print("local serving prompt == server prompt_token_ids")
+    else:
+        print(f"local serving prompt and server prompt_token_ids differ at index {local}")
+    expected = streams["expected_ids"]
+    divergence = first_divergence(train_ids, expected)
+    print(f"len(train)={len(train_ids)}  len(server)={len(expected)}")
+    if divergence is None:
+        print("no divergence over the common prefix")
+    else:
+        print(f"first divergence at index {divergence}:")
+        print(f"  train   {decode(train_ids[divergence:divergence + 12])!r}")
+        print(f"  server  {decode(expected[divergence:divergence + 12])!r}")
+    if len(train_ids) > len(expected):
+        extra = train_ids[len(expected):]
+        print(
+            f"train has trailing tokens the server never produced: {decode(extra)!r} "
+            f"(loss_mask={loss_mask[len(expected):]})"
+        )
+    elif len(expected) > len(train_ids):
+        print(f"server has trailing tokens training never sees: {decode(expected[len(train_ids):])!r}")
+
+
 def main() -> int:
     args = parse_args()
     from transformers import AutoTokenizer
@@ -262,6 +443,11 @@ def main() -> int:
 
     if args.show:
         for index, record in iter_records(args.data_path, args.record + 1):
+            if index == args.record and args.last_turn:
+                show_last_turn_record(
+                    tokenizer, parser, record, args.conversations_key, args.max_length
+                )
+                return 0
             if index == args.record:
                 show_record(
                     tokenizer, parser, template, record, args.conversations_key,
@@ -280,8 +466,15 @@ def main() -> int:
             counts["missing_conversations"] += 1
             continue
         total += 1
-        rendered = render_training_text(parser, messages)
-        for hazard in set(classify(messages, rendered, parser)):
+        rendered = render_training_text(parser, messages, record_tools(record))
+        hazards = set(classify(messages, rendered, parser, last_turn=args.last_turn))
+        if args.last_turn and record.get("regen_token_ids"):
+            streams = last_turn_streams(
+                tokenizer, parser, record, args.conversations_key, args.max_length
+            )
+            if token_ids_mismatch(streams):
+                hazards.add("token_ids_mismatch")
+        for hazard in hazards:
             counts[hazard] += 1
             examples.setdefault(hazard, index)
 
