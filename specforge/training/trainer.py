@@ -160,6 +160,9 @@ class Trainer:
             ack=not defer_queue_ack,
             num_workers=dataloader_num_workers,
             max_corrupt_offline_samples=max_corrupt_offline_samples,
+            # Pin in the existing loader workers so Domino's non-blocking H2D
+            # copies do not add pinning work to the training thread.
+            pin_memory=dataloader_num_workers > 0 and torch.cuda.is_available(),
         )
         if refs_for_epoch is not None:
             expected_refs = len(ref_source["refs"])

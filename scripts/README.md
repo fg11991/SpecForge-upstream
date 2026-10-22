@@ -300,7 +300,7 @@ specforge train -c <recipe>.yaml \
 
 外加 draft config 里的 `draft_vocab_size` 也要写成同一个数。**只改一处不会报错，
 但结果是错的。** `configs/qwen3-8b-dspark-draftvocab32k.json` +
-`examples/configs/qwen3-8b-dspark-draftvocab32k-offline.yaml` 是仓库里现成的一对，
+`examples/configs/offline/colocated/qwen3-8b-dspark-draftvocab32k-offline.yaml` 是仓库里现成的一对，
 照着改。
 
 ### 2.4 其余参数
@@ -324,7 +324,7 @@ specforge train -c <recipe>.yaml \
 ### 3.1 入口只有一个
 
 ```bash
-specforge train --config examples/configs/qwen3-8b-dspark-offline.yaml
+specforge train --config examples/configs/offline/colocated/qwen3-8b-dspark-offline.yaml
 ```
 
 没有 `scripts/train_*.py`。所有方法（EAGLE3 / DFlash / Domino / DSpark / P-EAGLE）、
@@ -341,9 +341,12 @@ specforge train --config examples/configs/qwen3-8b-dspark-offline.yaml
 
 ### 3.2 配方 + override
 
-recipe 放 `examples/configs/`，草稿模型结构放 `configs/`。命名规则：
-`*-offline.yaml` 吃预抓特征，`*-online.yaml` 边训边抓，`*-disaggregated.yaml` 是
-producer/consumer 拓扑。
+recipe 放 `examples/configs/`，草稿模型结构放 `configs/`。recipe 按目录分：
+`offline/colocated/` 吃预抓特征、只有 trainer（我们的昇腾 DSpark 配方都在这），
+`offline/disaggregated/` 是预抓特征的 producer/consumer 拓扑，`online/disaggregated/external/`
+边训边抓、Mooncake 和 SGLang 由自己起，`online/disaggregated/managed-local/` 由 SpecForge
+在本机起这些服务。**目录才是模式和拓扑的依据**，文件名里的 `-offline` / `-online` /
+`-disaggregated` 只是历史标签，见 `examples/configs/README.md`。
 
 **凡是跟这台机器有关的东西（路径、节点数、accumulation）都不要改 YAML，用点号 override：**
 

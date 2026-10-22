@@ -452,31 +452,17 @@ def parse_args():
     return args
 
 
-def _resolve_draft_vocab_size(source: str) -> int:
-    """Load ``draft_vocab_size`` from one existing local JSON file."""
+def _resolve_draft_vocab_size(draft_config: object) -> int:
+    """Read the vocabulary size from the canonical resolved draft config."""
 
-    expanded = Path(source).expanduser()
-    if not expanded.is_file():
-        raise FileNotFoundError(
-            "--draft-model-config must point to an existing local JSON file: "
-            f"{source}"
-        )
-    if expanded.suffix.lower() != ".json":
-        raise ValueError(
-            f"--draft-model-config must point to a local .json file: {source}"
-        )
-    try:
-        with expanded.open(encoding="utf-8") as stream:
-            payload = json.load(stream)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"invalid draft config JSON {expanded}: {exc}") from exc
-    if not isinstance(payload, dict):
-        raise ValueError(f"draft config JSON {expanded} must contain an object")
-    value = payload.get("draft_vocab_size", payload.get("vocab_size"))
+    missing = object()
+    value = getattr(draft_config, "draft_vocab_size", missing)
+    if value is missing:
+        value = getattr(draft_config, "vocab_size", None)
 
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(
-            f"draft model config {source!r} must define a positive "
+            "resolved draft model config must define a positive "
             f"draft_vocab_size (or vocab_size fallback), got {value!r}"
         )
     return value
@@ -1606,7 +1592,7 @@ def main():
         trust_remote_code=args.trust_remote_code,
     )
     capture_plan = resolve_offline_capture_plan(args, target_model_config)
-    draft_vocab_size = _resolve_draft_vocab_size(args.draft_model_config)
+    draft_vocab_size = _resolve_draft_vocab_size(capture_plan.draft_config)
     if args.filter_candidate_samples is not None:
         if capture_plan.loss_mask_filter is None:
             raise ValueError(

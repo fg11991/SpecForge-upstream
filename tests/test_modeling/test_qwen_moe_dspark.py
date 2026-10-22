@@ -443,7 +443,7 @@ class TestObjective(unittest.TestCase):
         ).train()
         keep = torch.tensor([[True, True, True], [True, False, False]])
         anchors = torch.tensor([[2, 10, 20], [5, 12, 30]])
-        model._sample_anchor_positions = lambda *_: (anchors, keep)
+        model._sample_anchor_positions = lambda *_, **__: (anchors, keep)
         blocks = model.draft_model.moe_blocks()
         logits = []
         handles = [

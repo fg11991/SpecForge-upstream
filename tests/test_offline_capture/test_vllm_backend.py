@@ -24,7 +24,7 @@ from safetensors.torch import save_file
 
 from scripts.prepare_hidden_states import HiddenStatesGenerator, build_target_model
 from specforge.algorithms.builtin import builtin_algorithm_registry
-from specforge.algorithms.common.dflash_family_data import (
+from specforge.algorithms.common.hidden_states_data import (
     normalize_dspark_offline_sample,
 )
 from specforge.offline_capture.sglang import OfflineSGLangCapture

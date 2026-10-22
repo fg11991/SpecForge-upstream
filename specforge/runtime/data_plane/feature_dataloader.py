@@ -112,6 +112,7 @@ class FeatureDataLoader:
         gc_interval_s: Optional[float] = 15.0,
         num_workers: int = 0,
         max_corrupt_offline_samples: int = 0,
+        pin_memory: bool = False,
     ) -> None:
         if (queue is None) == (refs is None):
             raise ValueError(
@@ -142,6 +143,7 @@ class FeatureDataLoader:
         self._corrupt_refs_lock = threading.Lock()
         self._replacement_ref: Optional[SampleRef] = None
         self._replacement_lock = threading.Lock()
+        self.pin_memory = bool(pin_memory)
         self._seek_batches = 0
         # Remote stores defer a physical free while the get() read-lease is live
         # (Mooncake remove -> -706): release() parks it and gc() must retry.
@@ -312,6 +314,15 @@ class FeatureDataLoader:
         ]
         if non_tensors:
             raise TypeError(f"collate_fn returned non-tensors for {non_tensors}")
+        if self.pin_memory:
+            batch_tensors = {
+                name: (
+                    value.pin_memory()
+                    if value.device.type == "cpu" and not value.is_pinned()
+                    else value
+                )
+                for name, value in batch_tensors.items()
+            }
         return TrainBatch(
             sample_ids=[r.sample_id for r in refs],
             strategy=self.strategy,
