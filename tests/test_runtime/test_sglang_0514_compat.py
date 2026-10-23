@@ -1,3 +1,5 @@
+"""API seams of the kept sglang 0.5.14 offline backend (sglang_backend.v0514)."""
+
 import ast
 import inspect
 import textwrap
@@ -7,8 +9,8 @@ from unittest import mock
 
 import torch
 
-from specforge.offline_capture.sglang_backend import patch as sglang_patch
-from specforge.offline_capture.sglang_backend import utils as sglang_utils
+from specforge.offline_capture.sglang_backend.v0514 import patch as sglang_patch
+from specforge.offline_capture.sglang_backend.v0514 import utils as sglang_utils
 
 
 class SGLang0514CompatibilityTest(unittest.TestCase):

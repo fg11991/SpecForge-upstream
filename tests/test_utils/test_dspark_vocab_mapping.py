@@ -125,6 +125,7 @@ _TERM_NAMES = (
     "tau_num",
     "tau_den",
     "kept_mass_num",
+    "walk_accepted",
 )
 
 

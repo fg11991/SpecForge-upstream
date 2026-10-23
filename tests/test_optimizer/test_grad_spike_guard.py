@@ -357,6 +357,65 @@ class TestOptimizerIntegration(unittest.TestCase):
         )
 
 
+class TestNonFiniteRunsBeforeTheGuard(unittest.TestCase):
+    """A NaN/Inf norm aborts the step in every guard mode, before the guard.
+
+    The guard alone treats a non-finite norm as a spike: "on" skips it, and
+    after max_consecutive_skips its circuit breaker would accept one.
+    """
+
+    def _primed(self, mode):
+        model, optimizer = _make_optimizer(seed=2, grad_spike_skip=mode)
+        guard = optimizer.spike_guard
+        guard.warmup_steps = 0
+        guard.min_observations = 3
+        for _ in range(3):
+            model.weight.grad = torch.full_like(model.weight, 0.01)
+            optimizer.step()
+        return model, optimizer
+
+    def test_non_finite_norm_raises_without_touching_any_state(self):
+        for mode in ("off", "observe", "on"):
+            for bad in (float("nan"), float("inf")):
+                with self.subTest(mode=mode, grad=bad):
+                    model, optimizer = self._primed(mode)
+                    guard = optimizer.spike_guard
+                    master = optimizer.fp32_params[0]
+                    state = optimizer.optimizer.state[master]
+                    weight = model.weight.detach().clone()
+                    exp_avg_sq = state["exp_avg_sq"].detach().clone()
+                    lr = optimizer.get_learning_rate()
+                    counters = (guard.steps, guard.flagged, guard.skipped)
+
+                    model.weight.grad = torch.full_like(model.weight, bad)
+                    with self.assertRaisesRegex(
+                        FloatingPointError, "non-finite global grad norm"
+                    ):
+                        optimizer.step()
+
+                    torch.testing.assert_close(model.weight, weight)
+                    torch.testing.assert_close(state["exp_avg_sq"], exp_avg_sq)
+                    self.assertEqual(optimizer.get_learning_rate(), lr)
+                    self.assertEqual((guard.steps, guard.flagged, guard.skipped), counters)
+                    self.assertIsNone(model.weight.grad)
+                    self.assertIsNone(master.grad)
+
+    def test_circuit_breaker_never_lets_a_non_finite_step_through(self):
+        model, optimizer = self._primed("on")
+        optimizer.spike_guard.max_consecutive_skips = 2
+        for _ in range(5):
+            model.weight.grad = torch.full_like(model.weight, float("nan"))
+            with self.assertRaises(FloatingPointError):
+                optimizer.step()
+        self.assertTrue(bool(torch.isfinite(model.weight).all()))
+
+    def test_finite_spikes_still_reach_the_guard(self):
+        model, optimizer = self._primed("on")
+        model.weight.grad = torch.full_like(model.weight, 1.0)
+        optimizer.step()
+        self.assertEqual(optimizer.spike_guard.skipped, 1)
+
+
 class TestResume(unittest.TestCase):
     def test_checkpoint_written_before_the_guard_existed_still_loads(self):
         model, optimizer = _make_optimizer(seed=4)

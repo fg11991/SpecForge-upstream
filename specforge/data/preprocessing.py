@@ -38,6 +38,7 @@ from transformers import PreTrainedTokenizer
 from ..distributed import get_draft_sp_group, get_sp_ring_group
 from .loss_mask import has_consecutive_supervised_tokens
 from .parse import (
+    DeepSeekV4OfficialParser,
     DeepSeekV4Parser,
     GeneralParser,
     GLMParser,
@@ -147,12 +148,14 @@ def preprocess_conversations(
         parser = GeneralParser(tokenizer, chat_template)
     elif chat_template.parser_type == "thinking":
         parser = ThinkingParser(tokenizer, chat_template)
+    elif chat_template.parser_type == "deepseek-v4":
+        parser = DeepSeekV4Parser(tokenizer, chat_template)
     elif chat_template.parser_type == "glm":
         parser = GLMParser(tokenizer, chat_template)
     elif chat_template.parser_type == "openai-harmony":
         parser = HarmonyParser(tokenizer, chat_template)
-    elif chat_template.parser_type == "deepseek-v4":
-        parser = DeepSeekV4Parser(tokenizer, chat_template)
+    elif chat_template.parser_type == "deepseek-v4-official":
+        parser = DeepSeekV4OfficialParser(tokenizer, chat_template)
     else:
         raise ValueError(f"Invalid parser type: {chat_template.parser_type}")
     kwargs_list = [{} for _ in range(len(conversations))]

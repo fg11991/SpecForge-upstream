@@ -3,7 +3,7 @@
 # state. Replace local paths before launch; do not use flex_attention on NPU.
 model:
   target_model_path: deepseek-ai/DeepSeek-V4-Flash-DSpark
-  draft_model_config: configs/deepseek-v4-flash-dspark.json
+  draft_model_config: configs/deepseek-v4-flash-dspark-moe.json
   draft_checkpoint_path: deepseek-ai/DeepSeek-V4-Flash-DSpark
   target_backend: sglang
   trust_remote_code: true

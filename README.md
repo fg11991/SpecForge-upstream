@@ -33,7 +33,7 @@ MoE 草稿与专家并行、多种 hidden 抓取后端、词表裁剪，以及�
 
 | 目标模型 | 草稿 | 草稿 config | 训练配方 | 状态 |
 | --- | --- | --- | --- | --- |
-| **DeepSeek-V4-Flash** | 官方 MoE DSpark（3 stage × 256 专家，19.85B） | [`deepseek-v4-flash-dspark.json`](./configs/deepseek-v4-flash-dspark.json)、[`-block7`](./configs/deepseek-v4-flash-dspark-block7.json) | [`deepseek-v4-flash-dspark-offline-npu.yaml`](./examples/configs/offline/colocated/deepseek-v4-flash-dspark-offline-npu.yaml) | ✅ 官方权重热启动 → EP8×DP8（8 机 64 卡）微调 → ModelSlim W8A8 → vLLM-Ascend 上机。430k 数据 6 epoch，领域集接受率 思考 60.9%→**67.9%**、非思考 69.4%→**72.0%**，通用集基本持平。[wiki](./my_docs/2026-09-18_DeepSeekV4-Flash_DSpark_昇腾微调适配_wiki.md) |
+| **DeepSeek-V4-Flash** | 官方 MoE DSpark（3 stage × 256 专家，19.85B） | [`deepseek-v4-flash-dspark-moe.json`](./configs/deepseek-v4-flash-dspark-moe.json)、[`-block7`](./configs/deepseek-v4-flash-dspark-moe-block7.json) | [`deepseek-v4-flash-dspark-offline-npu.yaml`](./examples/configs/offline/colocated/deepseek-v4-flash-dspark-offline-npu.yaml) | ✅ 官方权重热启动 → EP8×DP8（8 机 64 卡）微调 → ModelSlim W8A8 → vLLM-Ascend 上机。430k 数据 6 epoch，领域集接受率 思考 60.9%→**67.9%**、非思考 69.4%→**72.0%**，通用集基本持平。[wiki](./my_docs/2026-09-18_DeepSeekV4-Flash_DSpark_昇腾微调适配_wiki.md) |
 | **Qwen3.6-27B** | dense DSpark，词表裁到 64k / 32k | 上游 `qwen3.6-27b-dspark.json` + `draft_vocab_size` | [`qwen3.6-27b-dspark-disaggregated.yaml`](./examples/configs/online/disaggregated/managed-local/qwen3.6-27b-dspark-disaggregated.yaml) | ✅ 离线与 online（disaggregated）都在 tige 上跑通。[训练实践](./my_docs/2026-08-11_Qwen3.6-27B_DSpark_昇腾训练实践.md)、[online 稳定性治理](./my_docs/2026-08-17_DSpark_Online训练_稳定性治理.md) |
 | **Qwen3.8-27B** | dense DSpark（24/4 头、head_dim 256），可选 64k 词表 | [`qwen3.8-27b-dspark.json`](./configs/qwen3.8-27b-dspark.json)、[`-draftvocab64k`](./configs/qwen3.8-27b-dspark-draftvocab64k.json) | [`qwen3.8-27b-dspark-offline-npu.yaml`](./examples/configs/offline/colocated/qwen3.8-27b-dspark-offline-npu.yaml) | ✅ 已训练；同分布 CoT 集 SpecAcc 53.0%、平均接受长度 4.71，与训练 τ 4.74 吻合（来源：2026-10-14 实测，训练分布 100 条 CoT prompt、step60000 checkpoint、vLLM-Ascend 温度 0，尚未成文）。🔍 官方 CoT 集比 Qwen3.6 低约 10 个百分点，仍在排查（训推一致性和 label 质量已排除） |
 | **Qwen3.8-Flash-Next**（`qwen4_exp`） | MoE DSpark，512 专家（13.0B，EP）/ 64 专家（2.0B，DP） | [`-moe512.json`](./configs/qwen3.8-flash-next-dspark-moe512.json)、[`-moe64.json`](./configs/qwen3.8-flash-next-dspark-moe64.json) | [`qwen3.8-flash-next-dspark-offline-npu.yaml`](./examples/configs/offline/colocated/qwen3.8-flash-next-dspark-offline-npu.yaml) | 🚧 代码适配和离线正确性测试已完成（A2 上用 hf 后端抓特征、从 MTP 层热启动），上机训练与接受率数据待补。[适配报告](./my_docs/2026-10-09_Qwen3.8-Flash-Next_DSpark_SpecForge适配报告.md) |
@@ -109,9 +109,26 @@ uv venv -p 3.11 && source .venv/bin/activate
 uv pip install -v . --prerelease=allow
 ```
 
-昇腾上先装与 CANN 匹配的 `torch` / `torch_npu`，再装本仓库（必要时加 `--no-deps`）。
+**昇腾上一律 `pip install -e . --no-deps`。** `pyproject.toml` 跟随上游钉的是 CUDA 栈
+（`torch==2.13.0`、`transformers==5.12.1`、`sglang==0.5.18`），不加 `--no-deps` 会把
+NPU 环境里与 CANN 匹配的 `torch` / `torch_npu` 换掉。已经装好的目录之后只需 `git pull`。
 `hf` 抓取后端读 Flash-Next 需要 `transformers>=5.16.1`。其余平台说明见
-[安装文档](./docs/get_started/installation.md)。
+[安装文档](./docs/sections/get_started/installation.md)。
+
+### SGLang 版本
+
+当前昇腾栈是 **sglang 0.5.14**（torch / torch_npu 2.10.0，transformers 5.8.1）；
+上游已切到 0.5.18，两者都支持：
+
+| | 0.5.14 | 0.5.18 |
+| --- | --- | --- |
+| spec-capture 补丁 | `patches/sglang/v0.5.14/`（已含昇腾 Mooncake mount 修复） | `patches/sglang/v0.5.18/`，昇腾另需手动叠加 `spec-capture-ascend-mount.patch` |
+| 打补丁 | `scripts/apply_sglang_spec_capture_patch.sh` 按已装版本自动选目录，`--target` 可覆盖 | 同左 |
+| 离线抓取后端 | `specforge/offline_capture/sglang_backend/v0514/` | `specforge/offline_capture/sglang_backend/` |
+| DeepSeek-V4 aux 抓取 | 需先跑 `patches/sglang/v0.5.14/apply_deepseek_v4_capture.py` | sglang 原生 `set_dspark_layers_to_capture`，语义相同；**尚未在 NPU 上与 0.5.14 对拍** |
+
+离线后端按已装 sglang 版本自动选择，`SPECFORGE_SGLANG_BACKEND=v0514|current` 可强制指定。
+细节见 [sglang_patch_inventory.md](./specforge/inference/sglang_patch_inventory.md)。
 
 ### 全链路（以离线 DSpark 为例）
 
@@ -152,8 +169,8 @@ specforge export --to hf --checkpoint outputs/run1/<ckpt> \
 | --- | --- |
 | [scripts/README.md](./scripts/README.md) | **作业手册**：抓特征 → 裁词表 → 训练 → 导出上机的完整流程、每个脚本的用途 |
 | [examples/configs/README.md](./examples/configs/README.md) | 训练配方索引与命名规则，各目标模型配方的说明 |
-| [docs/basic_usage/training.md](./docs/basic_usage/training.md) | 训练配置字段全集、方法 / 拓扑支持矩阵 |
-| [docs/basic_usage/data_preparation.md](./docs/basic_usage/data_preparation.md) | 数据准备 |
+| [docs/sections/basic_usage/training.md](./docs/sections/basic_usage/training.md) | 训练配置字段全集、方法 / 拓扑支持矩阵 |
+| [docs/sections/basic_usage/data_preparation.md](./docs/sections/basic_usage/data_preparation.md) | 数据准备 |
 | [scripts/gates/README.md](./scripts/gates/README.md) | 单样本过拟合端到端闸门 |
 | [`my_docs/`](./my_docs) | 每次适配的过程记录与结论，按日期命名 |
 

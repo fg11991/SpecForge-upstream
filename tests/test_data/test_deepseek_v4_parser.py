@@ -9,6 +9,7 @@ import json
 import os
 import tempfile
 import unittest
+import unittest.mock
 from types import SimpleNamespace
 
 import torch
@@ -201,6 +202,45 @@ class DeepSeekV4RenderingTest(unittest.TestCase):
             rendered,
         )
         self.assertLess(rendered.index("## Tools"), rendered.index("SYS"))
+
+
+class TemplateRegistrationTest(unittest.TestCase):
+    """The fork's vLLM renderer and upstream's official renderer coexist."""
+
+    def test_both_deepseek_v4_templates_dispatch_to_their_own_parser(self):
+        from specforge.data import preprocessing
+        from specforge.data.parse import DeepSeekV4OfficialParser, DeepSeekV4Parser
+
+        for name, parser_cls in (
+            ("deepseek-v4", DeepSeekV4Parser),
+            ("deepseek-v4-official", DeepSeekV4OfficialParser),
+        ):
+            with self.subTest(template=name):
+                template = TEMPLATE_REGISTRY.get(name)
+                self.assertEqual(template.parser_type, name)
+                built = []
+
+                class _Recorder(parser_cls):
+                    def __init__(self, *args, **kwargs):
+                        built.append(type(self).__mro__[1])
+                        raise StopIteration
+
+                patched = {parser_cls.__name__: _Recorder}
+                with unittest.mock.patch.multiple(preprocessing, **patched):
+                    with self.assertRaises(StopIteration):
+                        preprocess_conversations(
+                            _CharTokenizer(),
+                            [[{"role": "user", "content": "hi"}]],
+                            template,
+                            max_length=64,
+                        )
+                self.assertEqual(built, [parser_cls])
+
+    def test_the_two_renderers_are_different_classes(self):
+        from specforge.data.parse import DeepSeekV4OfficialParser, DeepSeekV4Parser
+
+        self.assertFalse(issubclass(DeepSeekV4Parser, DeepSeekV4OfficialParser))
+        self.assertFalse(issubclass(DeepSeekV4OfficialParser, DeepSeekV4Parser))
 
 
 class AgentTrajectoryLoadingTest(unittest.TestCase):

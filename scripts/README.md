@@ -513,7 +513,7 @@ q/k norm（目标是 `x*(1+w)`、草稿是 `x*w`，拷贝时加 1）、router、
 
 | 脚本 | 用途 |
 | --- | --- |
-| `apply_sglang_spec_capture_patch.sh` | 给**已安装的** sglang（site-packages）打 spec-capture 补丁。幂等性是按**内容**判的不是按存在判的：应用过的补丁文本记在树旁边，补丁改了就先反向撤销旧的再打新的，不会在缓存的 venv / runner 上留一个过期版本。打补丁之前就存在的树，只有反向 dry-run 证明和当前补丁逐字节一致才会被接管，其余情况直接报错退出。`--target` 选 sglang 版本，`--reverse` 撤销。 |
+| `apply_sglang_spec_capture_patch.sh` | 给**已安装的** sglang（site-packages）打 spec-capture 补丁。幂等性是按**内容**判的不是按存在判的：应用过的补丁文本记在树旁边，补丁改了就先反向撤销旧的再打新的，不会在缓存的 venv / runner 上留一个过期版本。打补丁之前就存在的树，只有反向 dry-run 证明和当前补丁逐字节一致才会被接管，其余情况直接报错退出。默认按已安装的 sglang 版本自动选 `v0.5.14` / `v0.5.18` 目录（其他版本必须显式 `--target`），`--reverse` 撤销。0.5.18 + 昇腾 Mooncake 还要手动叠加 `patches/sglang/v0.5.18/spec-capture-ascend-mount.patch`（0.5.14 的补丁里已经包含）。 |
 
 ---
 
@@ -533,7 +533,7 @@ q/k norm（目标是 `x*(1+w)`、草稿是 `x*w`，拷贝时加 1）、router、
 相关的其他文档：
 
 - `examples/configs/README.md`——recipe 目录索引，命名规则
-- `docs/basic_usage/training.md`——训练配置字段的完整说明、方法/拓扑支持矩阵
-- `docs/basic_usage/data_preparation.md`——数据准备
+- `docs/sections/basic_usage/training.md`——训练配置字段的完整说明、方法/拓扑支持矩阵
+- `docs/sections/basic_usage/data_preparation.md`——数据准备
 - `scripts/gates/README.md`——单样本过拟合端到端验证
 - `my_docs/`——每次适配的过程记录和结论（按日期命名）

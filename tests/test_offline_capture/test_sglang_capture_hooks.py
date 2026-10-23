@@ -4,6 +4,14 @@ import types
 import unittest
 from unittest import mock
 
+# Load the backends' non-SGLang dependencies before any fake-module patch:
+# patch.dict restores sys.modules on exit, and dropping torch from it would make
+# the next test class re-import torch, which its C extension refuses.
+import torch  # noqa: F401
+import torch.distributed  # noqa: F401
+
+import specforge.distributed  # noqa: F401
+
 
 def _module(name, **attributes):
     module = types.ModuleType(name)
@@ -12,9 +20,20 @@ def _module(name, **attributes):
     return module
 
 
-class TestOfflineSGLangCaptureHooks(unittest.TestCase):
+class _CaptureHooksCases:
+    """The fork's capture fixes, run against each SGLang API's backend."""
+
+    #: Backend package under test; its capture/model_runner/utils are imported.
+    PACKAGE = None
+    #: Fakes for imports only that backend's capture module has.
+    EXTRA_FAKES = {}
+    #: Log level and text of the DSpark -> DFlash hook fallback.
+    FALLBACK_LEVEL = "WARNING"
+    FALLBACK_TEXT = "falling back"
+
     @classmethod
     def setUpClass(cls):
+        package = cls.PACKAGE
         fake_modules = {
             "sglang": _module("sglang"),
             "sglang.srt": _module("sglang.srt"),
@@ -62,40 +81,41 @@ class TestOfflineSGLangCaptureHooks(unittest.TestCase):
                 require_mlp_sync=mock.Mock(return_value=False),
                 require_mlp_tp_gather=mock.Mock(return_value=False),
             ),
-            "specforge.offline_capture.sglang_backend.model_runner": _module(
-                "specforge.offline_capture.sglang_backend.model_runner",
+            f"{package}.model_runner": _module(
+                f"{package}.model_runner",
                 SGLangRunner=object,
             ),
-            "specforge.offline_capture.sglang_backend.utils": _module(
-                "specforge.offline_capture.sglang_backend.utils",
+            f"{package}.utils": _module(
+                f"{package}.utils",
                 wrap_offline_eagle3_logits_processors=mock.Mock(),
             ),
+            **cls.EXTRA_FAKES,
         }
         cls._modules_patch = mock.patch.dict(sys.modules, fake_modules)
         cls._modules_patch.start()
-        sys.modules.pop("specforge.offline_capture.sglang_backend.capture", None)
-        cls.capture_module = importlib.import_module(
-            "specforge.offline_capture.sglang_backend.capture"
-        )
+        sys.modules.pop(f"{package}.capture", None)
+        cls.capture_module = importlib.import_module(f"{package}.capture")
 
     @classmethod
     def tearDownClass(cls):
-        sys.modules.pop("specforge.offline_capture.sglang_backend.capture", None)
+        sys.modules.pop(f"{cls.PACKAGE}.capture", None)
         cls._modules_patch.stop()
 
     def _backend(self, model):
         runner = types.SimpleNamespace(model=model)
         return self.capture_module.OfflineSGLangCaptureBackend(runner)
 
-    def test_dspark_falls_back_to_dflash_hook_with_warning(self):
+    def test_dspark_falls_back_to_dflash_hook_and_says_so(self):
         model = types.SimpleNamespace(set_dflash_layers_to_capture=mock.Mock())
         backend = self._backend(model)
 
-        with self.assertLogs(self.capture_module.logger, level="WARNING") as logs:
+        with self.assertLogs(
+            self.capture_module.logger, level=self.FALLBACK_LEVEL
+        ) as logs:
             backend.set_capture_layers([1, 9, 17], capture_method="dspark")
 
         model.set_dflash_layers_to_capture.assert_called_once_with([1, 9, 17])
-        self.assertIn("falling back", "\n".join(logs.output))
+        self.assertIn(self.FALLBACK_TEXT, "\n".join(logs.output))
 
     def test_dspark_prefers_dedicated_hook(self):
         model = types.SimpleNamespace(
@@ -231,6 +251,29 @@ class TestOfflineSGLangCaptureHooks(unittest.TestCase):
 
         self.assertTrue(captured["disable"])
         self.assertIs(result, mock.sentinel.logits_output)
+
+
+
+class TestV0514CaptureHooks(_CaptureHooksCases, unittest.TestCase):
+    PACKAGE = "specforge.offline_capture.sglang_backend.v0514"
+
+
+class TestCurrentCaptureHooks(_CaptureHooksCases, unittest.TestCase):
+    PACKAGE = "specforge.offline_capture.sglang_backend"
+    EXTRA_FAKES = {
+        "sglang.srt.distributed": _module("sglang.srt.distributed"),
+        "sglang.srt.distributed.parallel_state_wrapper": _module(
+            "sglang.srt.distributed.parallel_state_wrapper", ParallelState=object
+        ),
+        "sglang.srt.layers": _module("sglang.srt.layers"),
+        "sglang.srt.layers.dp_attention": _module(
+            "sglang.srt.layers.dp_attention",
+            compute_dp_attention_world_info=mock.Mock(),
+        ),
+    }
+    # Upstream's hook table resolves the fallback at INFO.
+    FALLBACK_LEVEL = "INFO"
+    FALLBACK_TEXT = "compatibility hook set_dflash_layers_to_capture"
 
 
 if __name__ == "__main__":

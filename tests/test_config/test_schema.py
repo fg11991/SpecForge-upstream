@@ -121,6 +121,24 @@ class ConfigSchemaTest(unittest.TestCase):
         self.assertIsNone(config.training.max_steps)
         self.assertIsNone(config.training.total_steps)
 
+    def test_external_cuda_transport_is_validated_after_environment_resolution(self):
+        payload = _online_payload()
+        payload["deployment"] = copy.deepcopy(ONLINE_DEPLOYMENT)
+        payload["deployment"]["disaggregated"]["receive_buffers"] = "cuda"
+        payload["deployment"]["disaggregated"]["mooncake_protocol"] = "tcp"
+        Config.model_validate(payload)  # MOONCAKE_PROTOCOL may override TCP.
+        payload["deployment"]["disaggregated"]["mooncake_protocol"] = "rdma"
+        cfg = Config.model_validate(payload)
+        self.assertEqual(cfg.deployment.disaggregated.receive_buffers, "cuda")
+        # a worker role config learns the transport from MOONCAKE_PROTOCOL only;
+        # the store factory re-checks it, so no typed protocol is accepted here
+        payload["deployment"]["disaggregated"].pop("mooncake_protocol")
+        Config.model_validate(payload)
+        payload["deployment"]["disaggregated"]["receive_buffers"] = "pinned"
+        cfg = Config.model_validate(payload)
+        self.assertEqual(cfg.deployment.disaggregated.receive_buffers, "pinned")
+        self.assertEqual(cfg.deployment.disaggregated.receive_pool_bytes, 8 << 30)
+
     def test_fsdp_sharding_is_typed(self):
         payload = copy.deepcopy(MINIMAL)
         payload["training"] = {"fsdp_sharding": "NO_SHARD"}
@@ -334,6 +352,22 @@ class ConfigSchemaTest(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "trainer role"):
             Config.model_validate(producer_payload)
 
+    def test_capture_server_gpu_put_requires_an_rdma_transport(self):
+        payload = _managed_local_payload(ep_size=1)
+        managed = payload["deployment"]["disaggregated"]["managed_local"]
+        managed["capture_servers"][0]["gpu_put"] = True
+        with self.assertRaisesRegex(ValidationError, "rdma"):
+            Config.model_validate(payload)
+        managed["mooncake"] = {"protocol": "rdma", "rdma_devices": "mlx5_0"}
+        cfg = Config.model_validate(payload)
+        server = cfg.deployment.disaggregated.managed_local.capture_servers[0]
+        self.assertTrue(server.gpu_put)
+        managed["capture_servers"][0].pop("gpu_put")
+        cfg = Config.model_validate(payload)
+        self.assertIsNone(
+            cfg.deployment.disaggregated.managed_local.capture_servers[0].gpu_put
+        )
+
     def test_unknown_backend_rejected(self):
         bad = {**MINIMAL, "model": {**MINIMAL["model"], "target_backend": "vllm"}}
         with self.assertRaises(ValidationError):
@@ -362,6 +396,71 @@ class ConfigSchemaTest(unittest.TestCase):
         payload["training"]["dspark_objective_chunk_blocks"] = 1
         with self.assertRaisesRegex(ValidationError, "dspark_objective_chunk_blocks"):
             Config.model_validate(payload)
+
+    def test_mtp_objective_chunk_size_yaml_reaches_model(self):
+        from specforge.algorithms.mtp.providers import build_training_model
+
+        for chunk_size in (None, 0, 17):
+            with self.subTest(chunk_size=chunk_size):
+                payload = _online_payload("mtp")
+                if chunk_size is not None:
+                    payload["training"]["mtp_objective_chunk_size"] = chunk_size
+                path = _write(payload, ".yaml")
+                try:
+                    config = load_config(path)
+                finally:
+                    os.unlink(path)
+                # Construction does not run the draft: this tests YAML ->
+                # validated config -> provider -> objective without weights.
+                parts = build_training_model(config, None, None, None, None)
+                expected = 4096 if chunk_size is None else chunk_size
+                self.assertEqual(config.training.mtp_objective_chunk_size, expected)
+                self.assertEqual(parts.model.objective_chunk_size, expected)
+
+        for invalid in (-1, 1.5):
+            payload = _online_payload("mtp")
+            payload["training"]["mtp_objective_chunk_size"] = invalid
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(
+                    ValidationError, "mtp_objective_chunk_size"
+                ):
+                    Config.model_validate(payload)
+
+    def test_dflash2_selector_objective_settings_are_bounded(self):
+        payload = _online_payload("dflash")
+        payload["training"]["dflash2_selector_loss_alpha"] = 0.25
+        payload["training"]["dflash2_selector_warmup_ratio"] = 0.1
+        payload["training"]["dflash2_selector_ramp_ratio"] = 0.2
+        payload["training"]["dflash2_selector_stop_gradient"] = True
+        config = Config.model_validate(payload)
+        self.assertEqual(config.training.dflash2_selector_loss_alpha, 0.25)
+        self.assertEqual(config.training.dflash2_selector_warmup_ratio, 0.1)
+        self.assertEqual(config.training.dflash2_selector_ramp_ratio, 0.2)
+        self.assertTrue(config.training.dflash2_selector_stop_gradient)
+
+        default_config = Config.model_validate(_online_payload("dflash"))
+        self.assertFalse(default_config.training.dflash2_selector_stop_gradient)
+
+        for field, invalid in (
+            ("dflash2_selector_loss_alpha", -0.1),
+            ("dflash2_selector_warmup_ratio", -0.1),
+            ("dflash2_selector_warmup_ratio", 1.1),
+            ("dflash2_selector_ramp_ratio", -0.1),
+            ("dflash2_selector_ramp_ratio", 1.1),
+        ):
+            with self.subTest(field=field, invalid=invalid):
+                invalid_payload = _online_payload("dflash")
+                invalid_payload["training"][field] = invalid
+                with self.assertRaisesRegex(ValidationError, field):
+                    Config.model_validate(invalid_payload)
+
+    def test_tv_is_a_supported_acceptance_loss_type(self):
+        payload = _online_payload("dflash")
+        payload["training"]["lk_loss_type"] = "tv"
+
+        config = Config.model_validate(payload)
+
+        self.assertEqual(config.training.lk_loss_type, "tv")
 
     def test_unknown_fields_and_unsupported_modes_fail_early(self):
         with self.assertRaises(ValidationError):
@@ -570,6 +669,7 @@ class ConfigSchemaTest(unittest.TestCase):
                     "resident_high_watermark_bytes": 4096,
                     "resident_low_watermark_bytes": 2048,
                     "feature_store_max_resident_bytes": 8192,
+                    "feature_store_max_quarantined_bytes": 16384,
                 },
             }
         )
@@ -577,6 +677,11 @@ class ConfigSchemaTest(unittest.TestCase):
         self.assertEqual(cfg.profiling.num_steps, 5)
         self.assertEqual(cfg.runtime.producer_concurrency, 3)
         self.assertEqual(cfg.runtime.in_flight_low_watermark, 16)
+        self.assertEqual(cfg.runtime.feature_store_max_quarantined_bytes, 16384)
+        self.assertEqual(
+            Config.model_validate(MINIMAL).runtime.feature_store_max_quarantined_bytes,
+            8 << 30,
+        )
 
         invalid_runtime = (
             {"producer_concurrency": 0},
@@ -593,6 +698,7 @@ class ConfigSchemaTest(unittest.TestCase):
                 "resident_high_watermark_bytes": 10,
                 "feature_store_max_resident_bytes": 9,
             },
+            {"feature_store_max_quarantined_bytes": -1},
         )
         for runtime in invalid_runtime:
             with self.subTest(runtime=runtime), self.assertRaises(ValidationError):
@@ -656,7 +762,7 @@ class ConfigSchemaTest(unittest.TestCase):
         payload["model"]["draft_model_config"] = os.path.join(
             os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
             "configs",
-            "deepseek-v4-flash-dspark.json",
+            "deepseek-v4-flash-dspark-moe.json",
         )
         payload["training"] = {
             "strategy": "dspark",

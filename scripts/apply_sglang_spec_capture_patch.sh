@@ -8,17 +8,21 @@
 # Idempotence is CONTENT-aware, not existence-based: the applied patch text is
 # recorded next to the tree, so a revised patch reverses the recorded one and
 # re-applies instead of silently keeping a stale version alive on cached
-# venvs/runners. A tree patched before this record existed is adopted only
-# when a reverse dry-run proves it matches the current patch byte-for-byte;
-# anything else fails loudly rather than testing against unknown server code.
+# venvs/runners. All checks and mutations use git apply, which is exact and
+# atomic. This also lets us safely recognize a pip-upgrade cache state: pip
+# replaces package-owned files but leaves our added sink and patch record.
 #
 # Usage: scripts/apply_sglang_spec_capture_patch.sh
-#          [--target v0.5.14|kimi-k3-ee560a2|kimi-k3-9acd9cb|kimi-k3-f8493a4]
+#          [--target auto|v0.5.14|v0.5.18|kimi-k3-ee560a2|kimi-k3-9acd9cb|kimi-k3-f8493a4]
 #          [--reverse]
+#
+# The default target, auto, follows the installed sglang version: 0.5.14
+# (the Ascend stack in use) and 0.5.18 each have their own patch directory.
+# Any other version must name its target explicitly.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
-TARGET="v0.5.14"
+TARGET="auto"
 PATCH_TARGET=""
 REVERSE=0
 while [[ $# -gt 0 ]]; do
@@ -42,9 +46,23 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+SGL_PARENT="${SPECFORGE_SGLANG_ROOT:-$(python -c 'import sglang, os; print(os.path.dirname(os.path.dirname(sglang.__file__)))')}"
+SGL_VERSION="${SPECFORGE_SGLANG_VERSION:-$(python -c 'import sglang; print(sglang.__version__)')}"
+
+if [[ "$TARGET" == "auto" ]]; then
+    case "$SGL_VERSION" in
+        0.5.14*) TARGET="v0.5.14" ;;
+        0.5.18*) TARGET="v0.5.18" ;;
+        *)
+            echo "ERROR: no spec-capture patch target matches installed sglang $SGL_VERSION; pass --target" >&2
+            exit 2
+            ;;
+    esac
+fi
+
 case "$TARGET" in
-    v0.5.14)
-        EXPECTED_VERSION_PREFIX="0.5.14"
+    v0.5.14|v0.5.18)
+        EXPECTED_VERSION_PREFIX="${TARGET#v}"
         PATCH_TARGET="$TARGET"
         ;;
     kimi-k3-ee560a2|kimi-k3-9acd9cb|kimi-k3-f8493a4)
@@ -63,50 +81,120 @@ case "$TARGET" in
         exit 2
         ;;
 esac
-PATCH="$HERE/patches/sglang/$PATCH_TARGET/spec-capture.patch"
+PATCH="${SPECFORGE_SPEC_CAPTURE_PATCH:-$HERE/patches/sglang/$PATCH_TARGET/spec-capture.patch}"
 
-SGL_PARENT="$(python -c 'import sglang, os; print(os.path.dirname(os.path.dirname(sglang.__file__)))')"
-SGL_VERSION="$(python -c 'import sglang; print(sglang.__version__)')"
 APPLIED_COPY="$SGL_PARENT/sglang/.spec_capture_patch.applied"
 SINK="$SGL_PARENT/sglang/srt/spec_capture_sink.py"
+
+if ! command -v git > /dev/null; then
+    echo "ERROR: git is required to verify and apply the spec-capture patch exactly" >&2
+    exit 1
+fi
+
+# git apply must treat $SGL_PARENT as a plain directory. When site-packages
+# lives inside a git checkout (a repo-local .venv is the documented install,
+# and a source tree is itself a repository) git resolves patch paths against
+# that repository's top level and silently SKIPS every file outside the
+# current subdirectory, exiting 0 without touching anything. Stop repository
+# discovery at $SGL_PARENT so paths always resolve relative to it.
+git_apply() {
+    GIT_CEILING_DIRECTORIES="$(dirname "$SGL_PARENT")" \
+        git -C "$SGL_PARENT" apply "$@"
+}
+
+check_apply() {
+    git_apply --check -p2 "$1" 2> /dev/null
+}
+
+check_reverse() {
+    git_apply --reverse --check -p2 "$1" 2> /dev/null
+}
+
+apply_exact() {
+    git_apply -p2 "$1"
+}
+
+reverse_exact() {
+    git_apply --reverse -p2 "$1"
+}
+
+fail_unknown_state() {
+    echo "ERROR: $SGL_PARENT/sglang carries an unknown spec-capture patch state" >&2
+    echo "reinstall sglang (or clear the cached venv) and re-run this script" >&2
+    exit 1
+}
+
+# A cached venv may retain files added by our old patch after pip upgrades the
+# package-owned files. Move the known added file aside, then require the new
+# patch to apply exactly before discarding the stale residue. Restore it on any
+# failed check so this recovery path never leaves a partial mutation behind.
+recover_pip_upgrade_cache() {
+    if [[ -z "$EXPECTED_VERSION_PREFIX" || "$SGL_VERSION" != "$EXPECTED_VERSION_PREFIX"* ]]; then
+        return 1
+    fi
+
+    local stale_sink=""
+    if [[ -f "$SINK" ]]; then
+        stale_sink="$SINK.specforge-stale.$$"
+        if [[ -e "$stale_sink" ]]; then
+            return 1
+        fi
+        mv "$SINK" "$stale_sink"
+    fi
+
+    if check_apply "$PATCH"; then
+        [[ -z "$stale_sink" ]] || rm -f "$stale_sink"
+        rm -f "$APPLIED_COPY"
+        echo "recovered stale spec-capture files left by a cached pip upgrade"
+        return 0
+    fi
+
+    if [[ -n "$stale_sink" && -f "$stale_sink" ]]; then
+        mv "$stale_sink" "$SINK"
+    fi
+    return 1
+}
 
 if [[ -n "$EXPECTED_VERSION_PREFIX" && "$SGL_VERSION" != "$EXPECTED_VERSION_PREFIX"* ]]; then
     echo "WARNING: installed sglang is $SGL_VERSION; the patch targets $TARGET" >&2
 fi
 
 if [[ "$REVERSE" == 1 ]]; then
-    patch --reverse -p2 --batch -N -d "$SGL_PARENT" < "$PATCH"
+    if ! check_reverse "$PATCH"; then
+        fail_unknown_state
+    fi
+    reverse_exact "$PATCH"
     rm -f "$APPLIED_COPY"
     echo "spec-capture patch $TARGET --reverse at $SGL_PARENT/sglang (sglang $SGL_VERSION)"
     exit 0
 fi
 
 if [[ -f "$APPLIED_COPY" ]]; then
-    if cmp -s "$APPLIED_COPY" "$PATCH"; then
+    if cmp -s "$APPLIED_COPY" "$PATCH" && check_reverse "$PATCH"; then
         echo "spec-capture patch $TARGET already applied at $SGL_PARENT/sglang"
         exit 0
     fi
-    echo "spec-capture patch changed; reversing the recorded version first"
-    patch --reverse -p2 --batch -d "$SGL_PARENT" < "$APPLIED_COPY"
+    if check_reverse "$APPLIED_COPY"; then
+        echo "spec-capture patch changed; reversing the recorded version first"
+        reverse_exact "$APPLIED_COPY"
+        rm -f "$APPLIED_COPY"
+    elif ! recover_pip_upgrade_cache; then
+        fail_unknown_state
+    fi
 elif [[ -f "$SINK" ]]; then
     # Patched before the applied-copy record existed. Adopt only a tree that
     # provably matches the current patch; otherwise demand a clean reinstall.
-    # git apply verifies exact content on reverse; BSD patch dry-runs do not.
-    if command -v git > /dev/null; then
-        matches() { git -C "$SGL_PARENT" apply --reverse --check -p2 "$PATCH" 2> /dev/null; }
-    else
-        matches() { patch --reverse --dry-run -p2 --batch -d "$SGL_PARENT" < "$PATCH" > /dev/null; }
-    fi
-    if matches; then
+    if check_reverse "$PATCH"; then
         cp "$PATCH" "$APPLIED_COPY"
         echo "spec-capture patch $TARGET already applied at $SGL_PARENT/sglang (adopted)"
         exit 0
     fi
-    echo "ERROR: $SGL_PARENT/sglang carries an unknown spec-capture patch state" >&2
-    echo "reinstall sglang (or clear the cached venv) and re-run this script" >&2
-    exit 1
+    fail_unknown_state
 fi
 
-patch -p2 --batch -N -d "$SGL_PARENT" < "$PATCH"
+if ! check_apply "$PATCH"; then
+    fail_unknown_state
+fi
+apply_exact "$PATCH"
 cp "$PATCH" "$APPLIED_COPY"
 echo "spec-capture patch $TARGET applied at $SGL_PARENT/sglang (sglang $SGL_VERSION)"

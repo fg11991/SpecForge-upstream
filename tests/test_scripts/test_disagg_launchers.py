@@ -18,6 +18,7 @@ KIMI_K3_CAPTURE_PATCH = (
     ROOT / "patches" / "sglang" / "kimi-k3-f8493a4" / "spec-capture.patch"
 )
 V0514_CAPTURE_PATCH = ROOT / "patches" / "sglang" / "v0.5.14" / "spec-capture.patch"
+V0518_CAPTURE_PATCH = ROOT / "patches" / "sglang" / "v0.5.18" / "spec-capture.patch"
 
 
 class DisaggregatedWrapperTest(unittest.TestCase):
@@ -152,6 +153,23 @@ class DisaggregatedWrapperTest(unittest.TestCase):
         self.assertIn('mount(segment_to_mount, protocol, "cpu")', source)
         self.assertIn("global_segment_size = 0", source)
         self.assertIn("local_buffer_size = 0", source)
+    def test_v0518_capture_patch_routes_capture_only_dspark(self):
+        source = V0518_CAPTURE_PATCH.read_text(encoding="utf-8")
+        added_source = "\n".join(
+            line[1:]
+            for line in source.splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        )
+        self.assertIn(
+            """is_dspark=(
+                self.spec_algorithm.is_dspark()
+                or (
+                    self.server_args.enable_spec_capture
+                    and self.server_args.spec_capture_method == "dspark"
+                )
+            )""",
+            added_source,
+        )
 
     def test_two_node_wrapper_keeps_training_on_the_unified_cli(self):
         self.assertTrue(os.access(TWO_NODE, os.X_OK))

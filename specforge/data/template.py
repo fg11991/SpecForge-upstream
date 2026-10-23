@@ -333,6 +333,21 @@ TEMPLATE_REGISTRY.register(
 )
 
 TEMPLATE_REGISTRY.register(
+    # Upstream's renderer: the official DeepSeek-V4-Flash-0731 Python encoder.
+    # "deepseek-v4" above is the fork's vLLM deepseek_v4 renderer, which is what
+    # the Ascend drafters were trained and served with.
+    name="deepseek-v4-official",
+    template=ChatTemplate(
+        assistant_header="<｜Assistant｜>",
+        user_header="<｜User｜>",
+        system_prompt=None,
+        end_of_turn_token="<｜end▁of▁sentence｜>",
+        parser_type="deepseek-v4-official",
+        enable_thinking=False,
+    ),
+)
+
+TEMPLATE_REGISTRY.register(
     name="glm-5.2",
     template=ChatTemplate(
         assistant_header="<|assistant|><think>",

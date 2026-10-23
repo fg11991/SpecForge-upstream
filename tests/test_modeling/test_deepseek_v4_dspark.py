@@ -657,7 +657,7 @@ class TestDeepseekV4ConfigContract(unittest.TestCase):
         path = os.path.join(
             os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
             "configs",
-            "deepseek-v4-flash-dspark.json",
+            "deepseek-v4-flash-dspark-moe.json",
         )
         with open(path, encoding="utf-8") as stream:
             payload = json.load(stream)

@@ -40,6 +40,7 @@ class DomainTrainerWiringTest(unittest.TestCase):
         max_steps=None,
         total_steps=None,
         optimizer_factory="OPT",
+        store="STORE",
     ):
         import specforge.training.trainer as tr
 
@@ -140,7 +141,7 @@ class DomainTrainerWiringTest(unittest.TestCase):
                 algorithm_name=algorithm.name,
                 make_step_strategy=algorithm.providers.step.build,
                 controller=dfc,
-                store="STORE",
+                store=store,
                 ref_source=ref_source,
                 model=model,
                 target_head="HEAD",
@@ -212,6 +213,37 @@ class DomainTrainerWiringTest(unittest.TestCase):
                 self.assertEqual(
                     optimizer.call_args.kwargs["total_steps"], expected_horizon
                 )
+    def test_pinned_receive_requests_device_tensors_from_the_loader(self):
+        import torch
+
+        from specforge.runtime.data_plane.mooncake_store import MooncakeFeatureStore
+        from tests.test_runtime.test_mooncake_store import _FakeMooncakeStore
+
+        store = MooncakeFeatureStore(
+            store=_FakeMooncakeStore(), receive_buffers="pinned"
+        )
+        with mock.patch.object(torch.cuda, "is_available", return_value=True):
+            with mock.patch.dict("os.environ", {"LOCAL_RANK": "2"}):
+                _, captured, _, _ = self._build({"refs": list(range(6))}, store=store)
+        self.assertEqual(captured["loader_kw"]["device"], torch.device("cuda", 2))
+
+    def test_pinned_receive_keeps_loader_on_explicit_cpu_device(self):
+        import torch
+
+        from specforge.runtime.data_plane.mooncake_store import MooncakeFeatureStore
+        from tests.test_runtime.test_mooncake_store import _FakeMooncakeStore
+
+        store = MooncakeFeatureStore(
+            store=_FakeMooncakeStore(), receive_buffers="pinned"
+        )
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.dict(
+                "os.environ", {"SPECFORGE_DEVICE": "cpu", "LOCAL_RANK": "0"}
+            ),
+        ):
+            _, captured, _, _ = self._build({"refs": list(range(6))}, store=store)
+        self.assertEqual(captured["loader_kw"]["device"], "cpu")
 
     def test_offline_wiring_matches_assemble_trainer(self):
         try:

@@ -11,11 +11,12 @@ description = "SpecForge: Speculative Decoding Training Framework"
 authors = [{name = "SGLang Team"}]
 urls = {Homepage = "https://github.com/sgl-project/SpecForge"}
 dependencies = [
-    "torch==2.11.0",
-    "transformers==5.8.1",
+    "torch==2.13.0",
+    "transformers==5.12.1",
     "datasets",
     "tqdm",
     "accelerate",
+    "click>=8.0",
     "huggingface-hub",
     "numpy",
     "openai-harmony",
@@ -23,7 +24,7 @@ dependencies = [
     "psutil",
     "pyyaml",
     "safetensors",
-    "sglang==0.5.14",
+    "sglang==0.5.18",
     "requests",
     "tensorboard",
     "typing-extensions",

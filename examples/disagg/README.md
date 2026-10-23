@@ -96,7 +96,13 @@ rcli exec --per-node <job> \
 The wrapper owns Mooncake/SGLang readiness and cross-node lifecycle only. Both
 roles still execute `specforge train -c ...`; it contains no legacy Python
 trainer and constructs no `torchrun` command. Set `SERVER_GPUS`, `TRAINER_GPUS`,
-`TRAINER_NPROC`, and `CONFIG` when the allocation differs. Both nodes must see
+`TRAINER_NPROC`, and `CONFIG` when the allocation differs. `SERVER_COUNT`
+starts that many capture servers on rank 0, each on the next `SERVER_TP`
+devices of `SERVER_GPUS` and on consecutive ports from `SERVER_PORT`; all of
+them are handed to the producer as `deployment.disaggregated.server_urls`.
+`MOONCAKE_DEFAULT_KV_LEASE_TTL` (milliseconds) sets the master's read lease
+for large feature payloads, and both nodes bind Mooncake's transfer engine to
+their published hostname (`MC_TCP_BIND_ADDRESS`). Both nodes must see
 the fresh `DISAGG_RUN_ROOT` path. References stay under its shared `control`
 directory, while the wrapper's lifecycle markers stay at the shared run root.
 The consumer's SQLite/WAL and rank inboxes default to the trainer-node-local
@@ -156,10 +162,25 @@ Rank 0 uses four GPUs for TP4 ModelOpt-FP4 capture; rank 1 defaults to four
 FSDP trainer ranks. Override `TARGET_MODEL_PATH`, `SERVER_GPUS`,
 `TRAINER_GPUS`, or `TRAINER_NPROC` for another allocation. The launcher keeps
 the unified radix tree enabled and does not pass `--disable-radix-cache`.
-Until #31847 is available in a supported SGLang release, install that PR's
-checkout into both nodes' environment. The wrapper applies SpecForge's
-checked-in capture patch before starting the server; the patch is dry-run
-validated against both v0.5.14 and #31847 commit `b7252cc`.
+SGLang v0.5.18 includes the Inkling support from #31847. Install v0.5.18 in
+both nodes' environment; the wrapper applies SpecForge's checked-in v0.5.18
+capture patch before starting the server.
+
+The Qwen3.8-27B DFlash2 variant runs eight TP1 capture servers on rank 0 and
+an eight-rank trainer on rank 1, with the Mooncake lease, segment sizes and
+in-flight watermarks measured for its 277-500 MB feature payloads:
+
+```bash
+export DISAGG_STORE_ID=qwen3.8-27b-dflash2-attempt-001
+export DISAGG_RUN_ROOT=/shared/specforge/$DISAGG_STORE_ID
+
+rcli exec --per-node <job> \
+  'bash examples/disagg/run_qwen3.8_27b_dflash2_disagg_2node.sh'
+```
+
+Its [runbook](../../docs/recipes/qwen3.8-27b-dflash2-disaggregated.md)
+explains the server/trainer split per GPU generation, the RDMA variant, and
+the measured throughput on B300 and H200 nodes.
 
 ## External and managed-local services
 
@@ -206,6 +227,14 @@ specforge train -c \
 The first command preserves the historical one-server + DP2 self-contained
 topology; the second owns two TP=2 servers plus the DP2 trainer.
 
+The Qwen3.8-27B DFlash2 recipe fills one 8-GPU node with four TP=1 capture
+servers on GPUs 0-3 and a DP4 trainer on GPUs 4-7:
+
+```bash
+specforge train -c \
+  examples/configs/online/disaggregated/managed-local/qwen3.8-27b-dflash2-4server-dp4-disaggregated.yaml
+```
+
 That opt-in profile starts, health-checks, and cleans up the owned local
 services. It does not change the default external-service boundary or attempt
 to schedule services on remote hosts.
@@ -226,6 +255,6 @@ Use `specforge train -c run.yaml --plan` to inspect the resolved role and
 process commands without starting workers. Secret-looking override values and
 URL userinfo are redacted.
 
-See the [disaggregated training guide](../../docs/basic_usage/disaggregated_training.md)
+See the [disaggregated training guide](../../docs/sections/basic_usage/disaggregated_training.md)
 for service prerequisites, recovery rules, and the online/offline data-plane
 contracts.
