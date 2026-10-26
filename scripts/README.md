@@ -300,7 +300,7 @@ specforge train -c <recipe>.yaml \
 
 外加 draft config 里的 `draft_vocab_size` 也要写成同一个数。**只改一处不会报错，
 但结果是错的。** `configs/qwen3-8b-dspark-draftvocab32k.json` +
-`examples/configs/offline/colocated/qwen3-8b-dspark-draftvocab32k-offline.yaml` 是仓库里现成的一对，
+`examples/configs/offline/colocated/qwen3-8b-dspark-draftvocab32k.yaml` 是仓库里现成的一对，
 照着改。
 
 ### 2.4 其余参数
@@ -324,7 +324,7 @@ specforge train -c <recipe>.yaml \
 ### 3.1 入口只有一个
 
 ```bash
-specforge train --config examples/configs/offline/colocated/qwen3-8b-dspark-offline.yaml
+specforge train --config examples/configs/offline/colocated/qwen3-8b-dspark.yaml
 ```
 
 没有 `scripts/train_*.py`。所有方法（EAGLE3 / DFlash / Domino / DSpark / P-EAGLE）、

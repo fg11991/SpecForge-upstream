@@ -459,14 +459,14 @@ class DSparkDraftVocabTest(unittest.TestCase):
         pruned, model = _build(DRAFT_VOCAB_SIZE)
         t2d, d2t = _mapping()
         pruned.install_vocab_mapping(t2d, d2t)
-        first = model._pruned_head_state()[0].clone()
+        first = model._pruned_head_state(model.lm_head.weight)[0].clone()
 
         other_counts = Counter({token: token + 1 for token in range(VOCAB_SIZE)})
         other_d2t, other_t2d = process_token_dict_to_mappings(
             other_counts, DRAFT_VOCAB_SIZE, VOCAB_SIZE
         )
         pruned.install_vocab_mapping(other_t2d, other_d2t)
-        second = model._pruned_head_state()[0]
+        second = model._pruned_head_state(model.lm_head.weight)[0]
 
         self.assertFalse(torch.equal(first, second))
 

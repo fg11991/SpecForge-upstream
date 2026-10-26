@@ -7,6 +7,7 @@ import os
 import tempfile
 import unittest
 from dataclasses import replace
+from unittest import mock
 
 from pydantic import ValidationError
 
@@ -103,14 +104,155 @@ class ConfigSchemaTest(unittest.TestCase):
         payload["data"]["max_corrupt_offline_samples"] = -1
         with self.assertRaises(ValidationError):
             Config.model_validate(payload)
+    def test_consumer_dispatch_defaults_and_validation(self):
+        from specforge.config.schema import RuntimeConfig
+
+        self.assertEqual(RuntimeConfig().consumer_dispatch, "round_robin")
+        self.assertEqual(
+            RuntimeConfig(consumer_dispatch="cost_balanced").consumer_dispatch,
+            "cost_balanced",
+        )
+        with self.assertRaises(ValidationError):
+            RuntimeConfig(consumer_dispatch="random")
+
+    def test_two_window_dispatch_is_independent_of_training_strategy(self):
+        for policy in ("two_window_bucketed", "two_window_joint_balanced"):
+            for strategy in ("dflash", "domino", "dspark", "eagle3"):
+                with self.subTest(policy=policy, strategy=strategy):
+                    payload = _online_payload(strategy)
+                    payload["runtime"] = {"consumer_dispatch": policy}
+                    self.assertEqual(
+                        Config.model_validate(payload).runtime.consumer_dispatch, policy
+                    )
+
+    def test_two_window_dispatch_checks_global_window_capacity(self):
+        for policy in ("two_window_bucketed", "two_window_joint_balanced"):
+            with self.subTest(policy=policy):
+                payload = _online_payload("dflash")
+                payload["training"].update(batch_size=2, accumulation_steps=2)
+                payload["deployment"]["disaggregated"][
+                    "consumer_state_dir"
+                ] = "/tmp/consumer-state"
+                payload["deployment"]["trainer"] = {
+                    "nnodes": 4,
+                    "nproc_per_node": 8,
+                    "master_addr": "localhost",
+                }
+                payload["runtime"] = {
+                    "consumer_dispatch": policy,
+                    "in_flight_high_watermark": 255,
+                }
+                with self.assertRaisesRegex(ValueError, "at least two global batches"):
+                    Config.model_validate(payload)
+                payload["runtime"]["in_flight_high_watermark"] = 256
+                with self.assertRaisesRegex(ValueError, "low watermark"):
+                    Config.model_validate(payload)
+                payload["runtime"]["in_flight_low_watermark"] = 256
+                self.assertEqual(
+                    Config.model_validate(payload).runtime.consumer_dispatch, policy
+                )
+
+    def test_two_window_dispatch_rejects_stranded_remainder(self):
+        for policy in ("two_window_bucketed", "two_window_joint_balanced"):
+            with self.subTest(policy=policy):
+                payload = _online_payload("dflash")
+                payload["training"].update(batch_size=4, accumulation_steps=1)
+                payload["runtime"] = {
+                    "consumer_dispatch": policy,
+                    "in_flight_high_watermark": 14,
+                    "in_flight_low_watermark": 4,
+                }
+                with self.assertRaisesRegex(ValueError, "low watermark.*quantum 8"):
+                    Config.model_validate(payload)
+                payload["runtime"]["in_flight_low_watermark"] = 8
+                Config.model_validate(payload)
+
+    def test_watermark_overrides_are_applied_before_config_validation(self):
+        from specforge.training.disaggregated import _online_flow_window
+
+        for policy in ("two_window_bucketed", "two_window_joint_balanced"):
+            payload = _online_payload("dflash")
+            payload["training"].update(batch_size=4, accumulation_steps=1)
+            payload["runtime"] = dict(
+                consumer_dispatch=policy,
+                in_flight_high_watermark=14,
+                in_flight_low_watermark=4,
+            )
+            for overrides, expected in (
+                ({"DISAGG_IN_FLIGHT_LOW_WATERMARK": "8"}, (14, 8)),
+                ({"DISAGG_IN_FLIGHT_HIGH_WATERMARK": "8"}, (8, None)),
+                ({"DISAGG_IN_FLIGHT_LOW_WATERMARK": "4"}, None),
+            ):
+                with (
+                    self.subTest(policy=policy, overrides=overrides),
+                    mock.patch.dict(os.environ, overrides, clear=True),
+                ):
+                    if expected is None:
+                        with self.assertRaisesRegex(ValueError, "low watermark"):
+                            Config.model_validate(payload)
+                    else:
+                        self.assertEqual(
+                            _online_flow_window(Config.model_validate(payload)),
+                            expected,
+                        )
+
+    def test_ddp_bucket_limit_is_optional_and_positive(self):
+        from specforge.config.schema import TrainingConfig
+
+        self.assertIsNone(TrainingConfig().ddp_bucket_cap_mb)
+        self.assertEqual(TrainingConfig(ddp_bucket_cap_mb=128).ddp_bucket_cap_mb, 128)
+        with self.assertRaises(ValidationError):
+            TrainingConfig(ddp_bucket_cap_mb=0)
 
     def test_liger_kernel_flag_is_typed_and_defaults_off(self):
         default = Config.model_validate(copy.deepcopy(MINIMAL))
-        self.assertFalse(default.model.use_liger_kernel)
+        self.assertIsNone(default.model.use_liger_kernel)
+
+        for value in (True, False):
+            payload = copy.deepcopy(MINIMAL)
+            payload["model"]["use_liger_kernel"] = value
+            self.assertIs(Config.model_validate(payload).model.use_liger_kernel, value)
 
         payload = copy.deepcopy(MINIMAL)
-        payload["model"]["use_liger_kernel"] = True
-        self.assertTrue(Config.model_validate(payload).model.use_liger_kernel)
+        payload["model"]["use_liger_kernel"] = "maybe"
+        with self.assertRaisesRegex(ValidationError, "use_liger_kernel"):
+            Config.model_validate(payload)
+
+    def test_explicit_liger_kernel_is_rejected_for_strategies_that_ignore_it(self):
+        dflash = _online_payload("dflash")
+        dflash["model"]["use_liger_kernel"] = True
+        self.assertIs(
+            resolve_run(Config.model_validate(dflash)).config.model.use_liger_kernel,
+            True,
+        )
+
+        for strategy in ("domino", "dspark", "eagle3", "mtp", "peagle"):
+            for value in (None, False, True):
+                with self.subTest(strategy=strategy, use_liger_kernel=value):
+                    payload = _online_payload(strategy)
+                    if strategy == "dspark":
+                        # DSpark validates vocab_mapping_path against the draft
+                        # config, so point it at a real, pruned one.
+                        payload["model"]["draft_model_config"] = os.path.join(
+                            os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
+                            "configs",
+                            "qwen3-8b-dspark-draftvocab32k.json",
+                        )
+                    if value is not None:
+                        payload["model"]["use_liger_kernel"] = value
+                    if strategy == "mtp":
+                        payload["training"]["attention_backend"] = "sdpa"
+                    cfg = Config.model_validate(payload)
+                    if value is not True:
+                        resolve_run(cfg)
+                        continue
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        rf"algorithm '{strategy}' does not support "
+                        r"model.use_liger_kernel=true \(its draft does not wire "
+                        r"Liger kernels\); remove the key or set it to false",
+                    ):
+                        resolve_run(cfg)
 
     def test_finite_online_run_can_derive_its_schedule_from_the_producer(self):
         payload = _online_payload("domino")
@@ -203,6 +345,40 @@ class ConfigSchemaTest(unittest.TestCase):
         invalid = _managed_local_payload(ep_size=8)
         with self.assertRaisesRegex(ValidationError, "no larger"):
             Config.model_validate(invalid)
+
+    def test_sglang_server_knobs_default_off_and_load_from_yaml(self):
+        default = Config.model_validate(_managed_local_payload(ep_size=1))
+        self.assertIsNone(default.model.sglang_max_prefill_tokens)
+        self.assertIsNone(default.model.sglang_linear_attn_prefill_backend)
+        self.assertIsNone(default.model.sglang_fp8_gemm_backend)
+        self.assertFalse(default.model.sglang_disable_cuda_graph)
+        self.assertEqual(default.model.sglang_extra_args, [])
+        server = default.deployment.disaggregated.managed_local.capture_servers[0]
+        self.assertEqual((server.extra_args, server.env), ([], {}))
+
+        payload = _managed_local_payload(ep_size=1)
+        payload["model"]["sglang_extra_args"] = ["--max-prefill-tokens", 65536]
+        payload["deployment"]["disaggregated"]["managed_local"]["capture_servers"][
+            0
+        ].update(
+            extra_args=["--prefill-max-requests", 4],
+            env={"SGLANG_SPEC_CAPTURE_TIMING": 1},
+        )
+        path = _write(payload, ".yaml")
+        self.addCleanup(os.unlink, path)
+        # Unquoted YAML numbers become the CLI/env strings SGLang reads.
+        cfg = load_config(path)
+        self.assertEqual(cfg.model.sglang_extra_args, ["--max-prefill-tokens", "65536"])
+        server = cfg.deployment.disaggregated.managed_local.capture_servers[0]
+        self.assertEqual(server.extra_args, ["--prefill-max-requests", "4"])
+        self.assertEqual(server.env, {"SGLANG_SPEC_CAPTURE_TIMING": "1"})
+
+        overridden = apply_overrides(
+            cfg, ["model.sglang_extra_args=[--enable-metrics]"]
+        )
+        self.assertEqual(overridden.model.sglang_extra_args, ["--enable-metrics"])
+        with self.assertRaisesRegex(ValidationError, "must not set --dtype"):
+            apply_overrides(cfg, ["model.sglang_extra_args=[--dtype, float16]"])
 
     def test_online_eagle3_preserves_multi_sample_batches(self):
         payload = _online_payload()
@@ -356,6 +532,10 @@ class ConfigSchemaTest(unittest.TestCase):
         payload = _managed_local_payload(ep_size=1)
         managed = payload["deployment"]["disaggregated"]["managed_local"]
         managed["capture_servers"][0]["gpu_put"] = True
+        # An unset protocol is resolved, and gpu_put rechecked, by the plan.
+        cfg = Config.model_validate(payload)
+        self.assertIsNone(cfg.deployment.disaggregated.managed_local.mooncake.protocol)
+        managed["mooncake"] = {"protocol": "tcp"}
         with self.assertRaisesRegex(ValidationError, "rdma"):
             Config.model_validate(payload)
         managed["mooncake"] = {"protocol": "rdma", "rdma_devices": "mlx5_0"}
@@ -453,6 +633,67 @@ class ConfigSchemaTest(unittest.TestCase):
                 invalid_payload["training"][field] = invalid
                 with self.assertRaisesRegex(ValidationError, field):
                     Config.model_validate(invalid_payload)
+
+    def test_dflash_teacher_metrics_is_typed_and_dflash_only(self):
+        default_config = Config.model_validate(_online_payload("dflash"))
+        self.assertTrue(default_config.training.dflash_teacher_metrics)
+
+        online = _online_payload("dflash")
+        online["training"]["dflash_teacher_metrics"] = False
+        offline = copy.deepcopy(MINIMAL)
+        offline["training"] = {"strategy": "dflash", "dflash_teacher_metrics": False}
+        # DFlash rejects a vocab mapping rather than silently ignoring it.
+        offline["model"].pop("vocab_mapping_path")
+        for payload in (online, offline):
+            with self.subTest(data=payload["data"]):
+                resolved = resolve_run(Config.model_validate(payload))
+                self.assertFalse(resolved.config.training.dflash_teacher_metrics)
+
+        for invalid in ("maybe", 2, None):
+            with self.subTest(invalid=invalid):
+                payload = _online_payload("dflash")
+                payload["training"]["dflash_teacher_metrics"] = invalid
+                with self.assertRaisesRegex(ValidationError, "dflash_teacher_metrics"):
+                    Config.model_validate(payload)
+
+        # DSpark and MTP train on the final hidden state; the other families
+        # never request it, so the opt-out would be silently meaningless there.
+        for strategy in ("domino", "dspark", "eagle3", "mtp", "peagle"):
+            with self.subTest(strategy=strategy):
+                payload = _online_payload(strategy)
+                payload["training"]["dflash_teacher_metrics"] = False
+                if strategy == "mtp":
+                    payload["training"]["attention_backend"] = "sdpa"
+                with self.assertRaisesRegex(
+                    ValueError, "does not support training.dflash_teacher_metrics"
+                ):
+                    resolve_run(Config.model_validate(payload))
+
+    def test_dflash_teacher_metrics_reaches_the_training_model(self):
+        from unittest import mock
+
+        from specforge.algorithms.dflash.providers import build_training_model
+
+        for enabled in (True, False):
+            with self.subTest(dflash_teacher_metrics=enabled):
+                payload = _online_payload("dflash")
+                payload["training"]["dflash_teacher_metrics"] = enabled
+                config = Config.model_validate(payload)
+                # Construction only: the family builder hands the factory its
+                # shared kwargs, and the objective records the config value.
+                with (
+                    mock.patch(
+                        "specforge.algorithms.common.dflash_family_model."
+                        "OnlineDFlashModel"
+                    ) as model_cls,
+                    mock.patch(
+                        "specforge.algorithms.model_providers."
+                        "_build_dflash_family_model",
+                        side_effect=lambda _cfg, _draft, _tok, factory: factory({}),
+                    ),
+                ):
+                    build_training_model(config, None, None, None, None)
+                self.assertIs(enabled, model_cls.call_args.kwargs["teacher_metrics"])
 
     def test_tv_is_a_supported_acceptance_loss_type(self):
         payload = _online_payload("dflash")

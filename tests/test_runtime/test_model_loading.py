@@ -403,21 +403,15 @@ class TargetKeyResolutionTest(unittest.TestCase):
             )
 
     def _resolve(self, root, embed_key, lm_head_key):
-        """Run just the index-side key resolution of _load_weights."""
+        """Load a 2x2 embedding/head pair; return the checkpoint keys read."""
+        from types import SimpleNamespace
+
         from specforge.modeling.target.target_utils import TargetEmbeddingsAndHead
 
-        instance = object.__new__(TargetEmbeddingsAndHead)
-        recorded = {}
-
-        def fake_load_file_content(file_path, keys, target_embed_key, target_head_key):
-            recorded["keys"] = list(keys)
-            recorded["embed"] = target_embed_key
-            recorded["head"] = target_head_key
-            return set(keys)
-
-        instance._load_file_content = fake_load_file_content
-        instance._load_weights(root, embed_key, lm_head_key, False)
-        return recorded
+        instance = TargetEmbeddingsAndHead(
+            SimpleNamespace(vocab_size=2, hidden_size=2, pad_token_id=None)
+        )
+        return instance._load_weights(root, embed_key, lm_head_key, False)
 
     def test_runtime_named_checkpoint_resolves_without_overrides(self):
         with tempfile.TemporaryDirectory() as root:
@@ -425,8 +419,7 @@ class TargetKeyResolutionTest(unittest.TestCase):
             recorded = self._resolve(
                 root, "model.embed_tokens.weight", "lm_head.weight"
             )
-        self.assertEqual(recorded["embed"], "embed.weight")
-        self.assertEqual(recorded["head"], "head.weight")
+        self.assertEqual(recorded, {"embed.weight", "head.weight"})
 
     def test_hf_named_checkpoint_is_unaffected(self):
         with tempfile.TemporaryDirectory() as root:
@@ -434,8 +427,7 @@ class TargetKeyResolutionTest(unittest.TestCase):
             recorded = self._resolve(
                 root, "model.embed_tokens.weight", "lm_head.weight"
             )
-        self.assertEqual(recorded["embed"], "model.embed_tokens.weight")
-        self.assertEqual(recorded["head"], "lm_head.weight")
+        self.assertEqual(recorded, {"model.embed_tokens.weight", "lm_head.weight"})
 
     def test_explicit_override_still_wins(self):
         with tempfile.TemporaryDirectory() as root:
@@ -443,8 +435,7 @@ class TargetKeyResolutionTest(unittest.TestCase):
             recorded = self._resolve(
                 root, "mtp.0.embed.weight", "mtp.2.head.weight"
             )
-        self.assertEqual(recorded["embed"], "mtp.0.embed.weight")
-        self.assertEqual(recorded["head"], "mtp.2.head.weight")
+        self.assertEqual(recorded, {"mtp.0.embed.weight", "mtp.2.head.weight"})
 
     def test_unresolvable_key_error_lists_what_the_checkpoint_has(self):
         with tempfile.TemporaryDirectory() as root:
@@ -454,6 +445,89 @@ class TargetKeyResolutionTest(unittest.TestCase):
         message = str(caught.exception)
         self.assertIn("lm_head.weight", message)
         self.assertIn("mtp.2.head.weight", message)
+
+
+class TargetHeadLoadingMatrixTest(unittest.TestCase):
+    """Key names x head_only x muP x tying, through the public loader.
+
+    The checkpoint holds an embedding of 2s and a head of 6s, so a folded muP
+    multiplier of 2 must leave exactly 3s: folded once, never zero or twice.
+    """
+
+    CANONICAL = ("model.embed_tokens.weight", "lm_head.weight")
+    ALIAS = ("embed.weight", "head.weight")
+
+    def _write(self, root, names, *, tied=False, mup=None):
+        from safetensors.torch import save_file
+
+        embed_name, head_name = names
+        tensors = {embed_name: torch.full((6, 4), 2.0)}
+        if not tied:
+            tensors[head_name] = torch.full((6, 4), 6.0)
+        save_file(tensors, os.path.join(root, "model.safetensors"))
+        config = {
+            "model_type": "llama",
+            "hidden_size": 4,
+            "num_attention_heads": 1,
+            "num_key_value_heads": 1,
+            "vocab_size": 6,
+            "tie_word_embeddings": tied,
+        }
+        if mup is not None:
+            config["logits_mup_width_multiplier"] = mup
+        with open(os.path.join(root, "config.json"), "w") as out:
+            json.dump(config, out)
+
+    def _load(self, root, *, head_only):
+        from specforge.modeling.target.target_utils import TargetEmbeddingsAndHead
+
+        return TargetEmbeddingsAndHead.from_pretrained(
+            root,
+            embed_key="model.embed_tokens.weight",
+            lm_head_key="lm_head.weight",
+            device="cpu",
+            dtype=torch.float32,
+            head_only=head_only,
+        )
+
+    def test_untied_head_is_folded_exactly_once(self):
+        for names in (self.CANONICAL, self.ALIAS):
+            for head_only in (False, True):
+                for mup in (None, 2):
+                    with self.subTest(names=names, head_only=head_only, mup=mup):
+                        with tempfile.TemporaryDirectory() as root:
+                            self._write(root, names, mup=mup)
+                            parts = self._load(root, head_only=head_only)
+                        expected = 6.0 / (mup or 1)
+                        torch.testing.assert_close(
+                            parts.lm_head.weight, torch.full((6, 4), expected)
+                        )
+                        if head_only:
+                            self.assertIsNone(parts.embed_tokens)
+                        else:
+                            torch.testing.assert_close(
+                                parts.embed_tokens.weight, torch.full((6, 4), 2.0)
+                            )
+
+    def test_tied_head_only_falls_back_to_one_shared_tensor(self):
+        for names in (self.CANONICAL, self.ALIAS):
+            with self.subTest(names=names):
+                with tempfile.TemporaryDirectory() as root:
+                    self._write(root, names, tied=True)
+                    parts = self._load(root, head_only=True)
+                self.assertIsNotNone(parts.embed_tokens)
+                self.assertIs(parts.lm_head.weight, parts.embed_tokens.weight)
+                torch.testing.assert_close(
+                    parts.lm_head.weight, torch.full((6, 4), 2.0)
+                )
+
+    def test_tied_head_refuses_to_fold_mup(self):
+        for head_only in (False, True):
+            with self.subTest(head_only=head_only):
+                with tempfile.TemporaryDirectory() as root:
+                    self._write(root, self.CANONICAL, tied=True, mup=2)
+                    with self.assertRaisesRegex(RuntimeError, "tied"):
+                        self._load(root, head_only=head_only)
 
 
 class DraftArchitectureValidationTest(unittest.TestCase):
@@ -759,6 +833,8 @@ class TargetHeadOnlyLoadingTest(unittest.TestCase):
                 {
                     "model_type": "llama",
                     "hidden_size": hidden,
+                    "num_attention_heads": 1,
+                    "num_key_value_heads": 1,
                     "vocab_size": vocab,
                     "tie_word_embeddings": False,
                 },
@@ -811,6 +887,8 @@ class TargetHeadOnlyLoadingTest(unittest.TestCase):
                     {
                         "model_type": "llama",
                         "hidden_size": 4,
+                        "num_attention_heads": 1,
+                        "num_key_value_heads": 1,
                         "vocab_size": 6,
                         "tie_word_embeddings": True,
                     },

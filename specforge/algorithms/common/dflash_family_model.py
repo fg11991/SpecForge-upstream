@@ -1,5 +1,5 @@
 # coding=utf-8
-"""DFlash-family training models and shared masking helpers."""
+"""DFlash-family training models."""
 
 import os
 from functools import partial
@@ -10,19 +10,39 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from specforge.algorithms.common.dflash_metrics import hard_label_prefix_counts
+from specforge.core import fused_loss
 from specforge.core.chunking import checkpointed_chunk_reduce
 from specforge.modeling.draft.dflash import DFlashDraftModel
+from specforge.modeling.draft.dflash_mask import (
+    create_dflash_block_mask,
+    create_dflash_sdpa_mask,
+)
 from specforge.modeling.draft.flex_attention_backend import flex_attention_backend
 from specforge.modeling.draft.vocab_mixin import OUT_OF_DRAFT_VOCAB_LABEL
 
+
+def _fused_dspark_loss_available(tensor: torch.Tensor) -> bool:
+    """True when the fused DSpark TV loss can run for ``tensor``.
+
+    The fused kernel needs a CUDA or Ascend NPU accelerator and an importable
+    Triton (triton-ascend on NPU).
+    """
+    if tensor.device.type not in ("cuda", "npu"):
+        return False
+    try:
+        import triton
+        import triton.language  # noqa: F401
+    except ImportError:
+        return False
+    return hasattr(triton, "jit")
+
 try:
-    from torch.nn.attention.flex_attention import BlockMask, create_block_mask
+    from torch.nn.attention.flex_attention import BlockMask
 
     FLEX_ATTENTION_AVAILABLE = True
 except ImportError:
     FLEX_ATTENTION_AVAILABLE = False
     BlockMask = None
-    create_block_mask = None
 
 # NPU workaround: flex_attention is not available on Ascend NPU.
 if hasattr(torch, "npu") and torch.npu.is_available():
@@ -41,6 +61,16 @@ _VALID_LOSS_TYPES = {
 }
 _DPACE_LOSS_TYPES = _VALID_LOSS_TYPES - {"dflash"}
 _VALID_LK_LOSS_TYPES = {None, "alpha", "lambda", "tv"}
+# "0" forces DFlash2's reference PyTorch unary head for A/B comparisons.
+_FUSED_UNARY_HEAD_ENV = "SPECFORGE_DFLASH_FUSED_HEAD"
+
+
+def _triton_available() -> bool:
+    try:
+        import triton  # noqa: F401
+    except ImportError:
+        return False
+    return True
 
 
 class SelectorTerms(NamedTuple):
@@ -241,125 +271,6 @@ def compute_walk_accepted_length_terms(
     return accepted.new_tensor((accepted_total, visited_count)).unbind()
 
 
-def create_dflash_sdpa_mask(
-    anchor_positions,
-    block_keep_mask,
-    S,
-    block_size,
-    device,
-    sliding_window: Optional[int] = None,
-    include_anchor_context: bool = False,
-    parallel_draft_visibility: bool = False,
-):
-    """Construct a full or sliding dense boolean DFlash mask."""
-
-    if sliding_window is not None and sliding_window <= 0:
-        raise ValueError("sliding_window must be > 0")
-    B, N = anchor_positions.shape
-    Q_LEN = N * block_size
-    KV_LEN = S + N * block_size
-
-    q_indices = torch.arange(Q_LEN, device=device).view(1, 1, -1, 1)  # (1, 1, Q_LEN, 1)
-    kv_indices = torch.arange(KV_LEN, device=device).view(
-        1, 1, 1, -1
-    )  # (1, 1, 1, KV_LEN)
-
-    q_block_ids = q_indices // block_size
-    q_block_offsets = q_indices % block_size
-
-    anchor_expanded = anchor_positions.view(B, 1, N, 1).repeat_interleave(
-        block_size, dim=2
-    )
-
-    context_limit = anchor_expanded + int(include_anchor_context)
-    mask_context = (kv_indices < S) & (kv_indices < context_limit)
-    if sliding_window is not None:
-        if parallel_draft_visibility:
-            context_lower_bound = context_limit - sliding_window
-        else:
-            # The current draft token occupies one slot in the window.
-            context_lower_bound = (
-                anchor_expanded + q_block_offsets - (sliding_window - 1)
-            )
-        mask_context = mask_context & (kv_indices >= context_lower_bound)
-
-    is_draft = kv_indices >= S
-    kv_block_ids = (kv_indices - S) // block_size
-    mask_draft = is_draft & (q_block_ids == kv_block_ids)
-    if sliding_window is not None and not parallel_draft_visibility:
-        kv_block_offsets = (kv_indices - S) % block_size
-        mask_draft = mask_draft & (kv_block_offsets <= q_block_offsets)
-
-    valid_block = block_keep_mask.view(B, 1, N, 1).repeat_interleave(block_size, dim=2)
-
-    final_mask = (mask_context | mask_draft) & valid_block
-    return final_mask
-
-
-def create_dflash_block_mask(
-    anchor_positions: torch.Tensor,
-    block_keep_mask: torch.Tensor,
-    S: int,
-    block_size: int,
-    device: torch.device,
-    flex_block_size=None,
-    sliding_window: Optional[int] = None,
-    include_anchor_context: bool = False,
-    parallel_draft_visibility: bool = False,
-):
-    """Construct a full or sliding Flex Attention mask for DFlash training."""
-
-    if sliding_window is not None and sliding_window <= 0:
-        raise ValueError("sliding_window must be > 0")
-
-    def dflash_mask_mod(b, h, q_idx, kv_idx):
-        q_block_id = q_idx // block_size
-        q_block_offset = q_idx % block_size
-        safe_q_block_id = q_block_id.clamp(max=N - 1)
-        anchor_pos = anchor_positions[b, safe_q_block_id]
-
-        is_context = kv_idx < S
-        # Strictly less than: matches inference where target_hidden[anchor_pos]
-        # is not available as context.
-        context_limit = anchor_pos + int(include_anchor_context)
-        mask_context = is_context & (kv_idx < context_limit)
-        if sliding_window is not None:
-            if parallel_draft_visibility:
-                context_lower_bound = context_limit - sliding_window
-            else:
-                # The current draft token occupies one slot in the window.
-                context_lower_bound = anchor_pos + q_block_offset - (sliding_window - 1)
-            mask_context = mask_context & (kv_idx >= context_lower_bound)
-
-        is_draft = kv_idx >= S
-        kv_block_id = (kv_idx - S) // block_size
-        mask_draft = is_draft & (q_block_id == kv_block_id)
-        if sliding_window is not None and not parallel_draft_visibility:
-            kv_block_offset = (kv_idx - S) % block_size
-            mask_draft = mask_draft & (kv_block_offset <= q_block_offset)
-
-        is_valid_block = block_keep_mask[b, safe_q_block_id]
-        in_bounds = q_block_id < N
-        return (mask_context | mask_draft) & is_valid_block & in_bounds
-
-    B, N = anchor_positions.shape
-    Q_LEN = N * block_size
-    KV_LEN = S + N * block_size
-
-    kwargs = {}
-    if flex_block_size is not None:
-        kwargs["BLOCK_SIZE"] = flex_block_size
-    return create_block_mask(
-        dflash_mask_mod,
-        B=B,
-        H=None,
-        Q_LEN=Q_LEN,
-        KV_LEN=KV_LEN,
-        device=device,
-        **kwargs,
-    )
-
-
 class OnlineDFlashModel(nn.Module):
     """DFlash online training wrapper with DFlash and D-PACE losses."""
 
@@ -384,6 +295,7 @@ class OnlineDFlashModel(nn.Module):
         kl_scale: float = 1.0,
         kl_decay: float = 1.0,
         metric_top_k: int = 16,
+        teacher_metrics: bool = True,
     ):
         super().__init__()
         if metric_top_k <= 0:
@@ -441,6 +353,11 @@ class OnlineDFlashModel(nn.Module):
         self.kl_decay = float(kl_decay)
         # Candidate-set width for top-K diagnostics on drafts without a selector.
         self.metric_top_k = int(metric_top_k)
+        # Diagnostics-only: compare against target_last_hidden_states when fed.
+        self.teacher_metrics = bool(teacher_metrics)
+        self._fused_unary_head_requested = (
+            os.environ.get(_FUSED_UNARY_HEAD_ENV, "1") != "0"
+        )
 
         candidate_selector = getattr(self.draft_model, "candidate_selector", None)
         self._selector_objective_enabled = (
@@ -488,6 +405,30 @@ class OnlineDFlashModel(nn.Module):
         label_index = draft.draft_vocab_index().to(device=weight.device)
         self._pruned_head_cache = (key, pruned_weight, label_index)
         return pruned_weight, label_index
+
+    def _use_fused_dspark_loss(self, draft_logits: torch.Tensor) -> bool:
+        """Whether the DSpark L1/acceptance terms use the fused TV kernel.
+
+        Never under a pruned vocabulary: fused TV compares two softmaxes over
+        the kept tokens, so its acceptance would be the renormalized one, not
+        the true ``sum_i min(q_i, p_i)`` that pruning caps at the kept mass.
+        ``SPECFORGE_DSPARK_FUSED_LOSS`` = ``1`` forces the kernel (which fails
+        loudly without Triton), ``0`` disables it. Unset, it runs for bf16 on
+        CUDA when Triton imports; on Ascend it stays opt-in, since the kernel
+        has not been validated there.
+        """
+        if self.use_draft_vocab:
+            return False
+        choice = os.environ.get("SPECFORGE_DSPARK_FUSED_LOSS")
+        if choice == "0":
+            return False
+        if choice == "1":
+            return True
+        return (
+            draft_logits.dtype == torch.bfloat16
+            and draft_logits.device.type == "cuda"
+            and _fused_dspark_loss_available(draft_logits)
+        )
 
     def apply_objective_head(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Project hidden states onto the vocabulary this objective supervises.
@@ -830,6 +771,9 @@ class OnlineDFlashModel(nn.Module):
             "S": seq_len,
             "block_size": self.block_size,
             "device": device,
+            "is_causal": getattr(
+                getattr(self.draft_model, "config", None), "is_causal", None
+            ),
         }
         if getattr(self.draft_model, "fixed_context_window", None) is not None:
             mask_args.update(
@@ -844,18 +788,22 @@ class OnlineDFlashModel(nn.Module):
             and flex_attention_backend() == "FLASH"
         ):
             # FLASH requires a minimum of this block size.
-            mask_args["flex_block_size"] = (256, 128)
-        full_attn_mask = mask_builder(**mask_args)
+            mask_args["BLOCK_SIZE"] = (256, 128)
         sliding_window = self.draft_model.sliding_window
-        dflash_attn_mask = full_attn_mask
-        if sliding_window is not None:
-            dflash_attn_mask = {
-                "full_attention": full_attn_mask,
-                "sliding_attention": mask_builder(
-                    **mask_args,
-                    sliding_window=sliding_window,
-                ),
-            }
+        if sliding_window is None:
+            dflash_attn_mask = mask_builder(**mask_args)
+        else:
+            # Build only the masks the draft's layers consume; an all-sliding
+            # draft never reads the full mask. Drafts that do not expose their
+            # layer layout receive both.
+            layer_types = getattr(self.draft_model, "layer_types", None)
+            dflash_attn_mask = {}
+            if layer_types is None or "full_attention" in layer_types:
+                dflash_attn_mask["full_attention"] = mask_builder(**mask_args)
+            dflash_attn_mask["sliding_attention"] = mask_builder(
+                **mask_args,
+                sliding_window=sliding_window,
+            )
 
         draft_kwargs = {}
         if self.attention_backend == "flex_attention":
@@ -905,12 +853,14 @@ class OnlineDFlashModel(nn.Module):
     def _selector_chunk_terms(
         self,
         candidate_selector: nn.Module,
-        objective_logits: torch.Tensor,
+        objective_logits: Optional[torch.Tensor],
         hidden: torch.Tensor,
         target_ids: torch.Tensor,
         predecessor_ids: torch.Tensor,
         loss_weights: torch.Tensor,
         weight_mask: torch.Tensor,
+        topk_values: Optional[torch.Tensor] = None,
+        topk_ids: Optional[torch.Tensor] = None,
     ) -> SelectorTerms:
         """Return additive selector terms for one enabled objective chunk.
 
@@ -920,21 +870,30 @@ class OnlineDFlashModel(nn.Module):
         with ``find_unused_parameters=False`` observes every selector parameter.
         The caller flattens these fields into ``DFlashObjectiveTerms`` to preserve
         ``checkpointed_chunk_reduce``'s flat tuple contract.
+
+        ``topk_values`` and ``topk_ids`` supply a precomputed strict unary top-k
+        (the fused head); otherwise it is taken from ``objective_logits``.
         """
 
         if self.selector_stop_gradient:
             # Isolate only the selector objective. The caller still uses the
             # original tensors for the primary DFlash/D-PACE/LK objective.
-            objective_logits = objective_logits.detach()
+            if objective_logits is not None:
+                objective_logits = objective_logits.detach()
+            if topk_values is not None:
+                topk_values = topk_values.detach()
             hidden = hidden.detach()
 
         # Match serving exactly: train only against the strict unary top-k.
         # Candidate misses are a backbone/recall failure, not a selector
         # classification example, so they carry no selector gradient.
-        unary_logits, candidate_ids = objective_logits.topk(
-            candidate_selector.top_k,
-            dim=-1,
-        )
+        if topk_ids is None:
+            unary_logits, candidate_ids = objective_logits.topk(
+                candidate_selector.top_k,
+                dim=-1,
+            )
+        else:
+            unary_logits, candidate_ids = topk_values, topk_ids
         target_matches = candidate_ids.eq(target_ids.unsqueeze(-1))
         target_is_candidate = target_matches.any(dim=-1)
         target_candidate_index = target_matches.long().argmax(dim=-1)
@@ -985,6 +944,39 @@ class OnlineDFlashModel(nn.Module):
             .expand(-1, weight_mask.shape[1], -1)
         )
 
+    def _use_fused_unary_head(self, hidden: torch.Tensor) -> bool:
+        """Whether the objective can use the fused Triton DFlash2 unary head.
+
+        The fused head covers DFlash2's identity unary transform over a frozen
+        BF16 ``nn.Linear`` target head on CUDA. Plain DFlash, transformed or
+        trainable heads, other devices, and ``SPECFORGE_DFLASH_FUSED_HEAD=0``
+        keep the reference PyTorch objective.
+        """
+
+        if not self._fused_unary_head_requested or self.block_size <= 1:
+            return False
+        if getattr(self.draft_model, "candidate_selector", None) is None:
+            return False
+        is_identity = getattr(
+            self.draft_model, "unary_logits_transform_is_identity", None
+        )
+        if is_identity is None or not is_identity():
+            return False
+        head = self.lm_head
+        if not isinstance(head, nn.Linear) or head.bias is not None:
+            return False
+        weight = head.weight
+        if (
+            weight.requires_grad
+            or weight.dtype != torch.bfloat16
+            or not weight.is_cuda
+            or type(weight.data) is not torch.Tensor
+        ):
+            return False
+        if hidden.dtype != torch.bfloat16 or not hidden.is_cuda:
+            return False
+        return _triton_available()
+
     def _dflash_objective_chunk_terms(
         self,
         hidden: torch.Tensor,
@@ -992,30 +984,52 @@ class OnlineDFlashModel(nn.Module):
         weight_mask: torch.Tensor,
         predecessor_ids: torch.Tensor,
         sequence_anchor_scale: Optional[torch.Tensor] = None,
+        *,
+        fused_head: bool = False,
     ) -> DFlashObjectiveTerms:
-        """Return a flat tuple of additive objective and metric tensors."""
+        """Return a flat tuple of additive objective and metric tensors.
+
+        ``fused_head=True`` (see ``_use_fused_unary_head``) takes the unary CE,
+        strict top-k, and argmax from the fused Triton head. Its inputs omit
+        block slot 0, so decay positions start at 1.
+        """
 
         batch_size, num_blocks, block_size, hidden_size = hidden.shape
-        logits = self.lm_head(
-            hidden.reshape(batch_size, num_blocks * block_size, hidden_size)
-        ).reshape(batch_size, num_blocks, block_size, -1)
         candidate_selector = getattr(self.draft_model, "candidate_selector", None)
-        objective_logits = (
-            self.draft_model.transform_unary_logits(logits)
-            if candidate_selector is not None
-            else logits
-        )
-        neg_log_q = F.cross_entropy(
-            objective_logits.reshape(-1, objective_logits.shape[-1]),
-            target_ids.reshape(-1),
-            reduction="none",
-        ).reshape_as(target_ids)
+        objective_logits = None
+        topk_values = topk_ids = fused_predicted_ids = None
+        if fused_head:
+            from specforge.core.dflash_head_triton import dflash_unary_head_fused
+
+            neg_log_q, topk_values, topk_ids, fused_predicted_ids = (
+                dflash_unary_head_fused(
+                    hidden,
+                    self.lm_head.weight,
+                    target_ids,
+                    candidate_selector.top_k if self._selector_objective_enabled else 0,
+                )
+            )
+        else:
+            logits = self.lm_head(
+                hidden.reshape(batch_size, num_blocks * block_size, hidden_size)
+            ).reshape(batch_size, num_blocks, block_size, -1)
+            objective_logits = (
+                self.draft_model.transform_unary_logits(logits)
+                if candidate_selector is not None
+                else logits
+            )
+            neg_log_q = F.cross_entropy(
+                objective_logits.reshape(-1, objective_logits.shape[-1]),
+                target_ids.reshape(-1),
+                reduction="none",
+            ).reshape_as(target_ids)
 
         target_probability = torch.exp(-neg_log_q)
         loss_weights = weight_mask
         if self.loss_type == "dflash":
             if self.loss_decay_gamma is not None and self.loss_decay_gamma > 0:
                 positions = torch.arange(
+                    1 if fused_head else 0,
                     self.block_size,
                     device=hidden.device,
                 ).view(1, 1, -1)
@@ -1067,10 +1081,14 @@ class OnlineDFlashModel(nn.Module):
                 predecessor_ids=predecessor_ids,
                 loss_weights=loss_weights,
                 weight_mask=weight_mask,
+                topk_values=topk_values,
+                topk_ids=topk_ids,
             )
 
         with torch.no_grad():
-            predicted_ids = objective_logits.argmax(dim=-1)
+            predicted_ids = (
+                fused_predicted_ids if fused_head else objective_logits.argmax(dim=-1)
+            )
             correct_num = (
                 ((predicted_ids == target_ids) & (weight_mask > 0.5)).sum().float()
             )
@@ -1604,12 +1622,59 @@ class OnlineDFlashModel(nn.Module):
                 target_last_hidden_states,
                 safe_label_indices,
             )
-            if target_last_hidden_states is not None and collect_detailed_metrics
+            if (
+                target_last_hidden_states is not None
+                and collect_detailed_metrics
+                and self.teacher_metrics
+            )
             else None
         )
         sequence_anchor_scale = None
         if self.loss_type in _DPACE_LOSS_TYPES:
             sequence_anchor_scale = self._sequence_anchor_scale(weight_mask)
+        metric_terms = None
+        if collect_detailed_metrics:
+            # Reduce the detached diagnostics first: their full-vocabulary
+            # temporaries are released before the objective keeps state for
+            # backward (the fused head keeps its BF16 logits).
+            metric_terms = DFlashMetricTerms(
+                *checkpointed_chunk_reduce(
+                    partial(
+                        self._dflash_metric_chunk_terms,
+                        total_blocks=anchor_positions.shape[1],
+                    ),
+                    hidden_4d.detach(),
+                    target_ids,
+                    weight_mask,
+                    predecessor_ids,
+                    aligned_target_hidden,
+                    sequence_anchor_scale,
+                    torch.arange(anchor_positions.shape[1], device=device).unsqueeze(0),
+                    chunk_size=self.objective_chunk_blocks,
+                    dim=1,
+                )
+            )
+        objective_function = self._dflash_objective_chunk_terms
+        objective_inputs = (
+            hidden_4d,
+            target_ids,
+            weight_mask,
+            predecessor_ids,
+            sequence_anchor_scale,
+        )
+        fused_head = self._use_fused_unary_head(hidden_4d)
+        if fused_head:
+            # Block slot 0 holds the clean anchor. ``weight_mask`` zeroes it in
+            # every objective, selector, and accuracy term, and D-PACE treats it
+            # as a multiplicative no-op, so the fused head skips its rows. The
+            # fused head saves only its BF16 logits, which replaces activation
+            # checkpointing's second LM-head projection.
+            # ``sequence_anchor_scale`` is per anchor ([B, N, 1]) and broadcasts.
+            objective_function = partial(objective_function, fused_head=True)
+            objective_inputs = (
+                *(tensor[:, :, 1:] for tensor in objective_inputs[:4]),
+                sequence_anchor_scale,
+            )
         (
             ce_loss_num,
             tv_loss_num,
@@ -1623,14 +1688,11 @@ class OnlineDFlashModel(nn.Module):
             selector_weight_den,
             selector_covered_num,
         ) = checkpointed_chunk_reduce(
-            self._dflash_objective_chunk_terms,
-            hidden_4d,
-            target_ids,
-            weight_mask,
-            predecessor_ids,
-            sequence_anchor_scale,
+            objective_function,
+            *objective_inputs,
             chunk_size=self.objective_chunk_blocks,
             dim=1,
+            checkpoint=not fused_head,
         )
         token_loss_num = self._compose_token_objective(
             ce_loss_num,
@@ -1676,23 +1738,7 @@ class OnlineDFlashModel(nn.Module):
         candidate_selector = getattr(self.draft_model, "candidate_selector", None)
         sum_metrics = {}
         if collect_detailed_metrics:
-            terms = DFlashMetricTerms(
-                *checkpointed_chunk_reduce(
-                    partial(
-                        self._dflash_metric_chunk_terms,
-                        total_blocks=anchor_positions.shape[1],
-                    ),
-                    hidden_4d.detach(),
-                    target_ids,
-                    weight_mask,
-                    predecessor_ids,
-                    aligned_target_hidden,
-                    sequence_anchor_scale,
-                    torch.arange(anchor_positions.shape[1], device=device).unsqueeze(0),
-                    chunk_size=self.objective_chunk_blocks,
-                    dim=1,
-                )
-            )
+            terms = metric_terms
             block_valid = (weight_mask[..., 1:] > 0.5).any(dim=-1)
             ratio_metrics["dflash/hard_label/walk_accepted_length"] = (
                 compute_walk_accepted_length_terms(
@@ -2288,9 +2334,16 @@ class OnlineDSparkModel(OnlineDFlashModel):
         tau_den = zero
         accept_probability = None
 
-        draft_probabilities = None
         teacher_ids = None
         kept_mass_num = zero
+        target_logits = None
+        # Materialized only on the eager path; the fused path never builds them.
+        draft_probabilities = None
+        target_probabilities = None
+        # log of the teacher's normalizer: over the full target vocabulary, so
+        # probabilities derived from it are the target's TRUE ones even when the
+        # head is pruned to the kept tokens.
+        teacher_log_normalizer = None
         if aligned_target_hidden is not None:
             flat_teacher = aligned_target_hidden.reshape(
                 batch_size,
@@ -2305,42 +2358,65 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 target_logits = self.apply_teacher_head(flat_teacher).reshape_as(
                     draft_logits
                 )
-                # Distillation target: renormalized over the kept tokens. The
-                # draft cannot place mass outside them, so its distribution sums
-                # to one there; a target summing to the kept mass instead would
-                # give the loss an irreducible floor and bias every gradient.
-                teacher_conditional = torch.softmax(target_logits.float(), dim=-1)
                 teacher_ids = target_logits.argmax(dim=-1)
                 if self.use_draft_vocab:
-                    # Acceptance target: the target's TRUE probabilities, which
-                    # sum to the kept mass, not to one. Renormalizing here would
-                    # claim a token is accepted at the rate it would have if the
-                    # pruned tokens did not exist -- see _full_vocab_logsumexp.
-                    full_log_normalizer = self._full_vocab_logsumexp(
+                    teacher_log_normalizer = self._full_vocab_logsumexp(
                         flat_teacher
                     ).reshape(batch_size, num_blocks, block_size, 1)
-                    target_probabilities = torch.exp(
-                        target_logits.float() - full_log_normalizer
-                    )
-                else:
-                    target_probabilities = teacher_conditional
-            draft_probabilities = torch.softmax(draft_logits.float(), dim=-1)
-            l1_per_token = (draft_probabilities - teacher_conditional).abs().sum(dim=-1)
-            if self.use_draft_vocab:
-                # sum_i min(q_i, p_i) over the kept tokens: the exact single-step
-                # acceptance rate for a draft that can only propose them. Bounded
-                # above by the kept mass, which is the ceiling pruning imposes.
-                accept_probability = (
-                    torch.minimum(draft_probabilities, target_probabilities)
-                    .sum(dim=-1)
-                    .clamp(0.0, 1.0)
-                )
-                kept_mass_num = (target_probabilities.sum(dim=-1) * eval_mask).sum()
+            if self._use_fused_dspark_loss(draft_logits):
+                # Fused TV: l1 = 2 * tv and accept = 1 - tv for normalized
+                # softmax pairs; no [B, T, V] probability tensor materialized.
+                tv_per_token = fused_loss.fused_tv_loss(
+                    draft_logits.reshape(
+                        batch_size, num_blocks * block_size, vocab_size
+                    ),
+                    target_logits.reshape(
+                        batch_size, num_blocks * block_size, vocab_size
+                    ),
+                ).reshape_as(target_ids)
+                l1_per_token = 2.0 * tv_per_token
+                accept_probability = (1.0 - tv_per_token).clamp(0.0, 1.0)
             else:
-                # Algebraically the same quantity when the teacher sums to one.
-                # Kept as the original expression so the unpruned path stays
-                # bit-identical rather than merely equivalent.
-                accept_probability = (1.0 - 0.5 * l1_per_token).clamp(0.0, 1.0)
+                with torch.no_grad():
+                    # Distillation target: renormalized over the kept tokens. The
+                    # draft cannot place mass outside them, so its distribution
+                    # sums to one there; a target summing to the kept mass
+                    # instead would give the loss an irreducible floor and bias
+                    # every gradient.
+                    teacher_conditional = torch.softmax(target_logits.float(), dim=-1)
+                    if self.use_draft_vocab:
+                        # Acceptance target: the target's TRUE probabilities,
+                        # which sum to the kept mass, not to one. Renormalizing
+                        # here would claim a token is accepted at the rate it
+                        # would have if the pruned tokens did not exist -- see
+                        # _full_vocab_logsumexp.
+                        target_probabilities = torch.exp(
+                            target_logits.float() - teacher_log_normalizer
+                        )
+                    else:
+                        target_probabilities = teacher_conditional
+                draft_probabilities = torch.softmax(draft_logits.float(), dim=-1)
+                l1_per_token = (
+                    (draft_probabilities - teacher_conditional).abs().sum(dim=-1)
+                )
+                if self.use_draft_vocab:
+                    # sum_i min(q_i, p_i) over the kept tokens: the exact
+                    # single-step acceptance rate for a draft that can only
+                    # propose them. Bounded above by the kept mass, which is the
+                    # ceiling pruning imposes.
+                    accept_probability = (
+                        torch.minimum(draft_probabilities, target_probabilities)
+                        .sum(dim=-1)
+                        .clamp(0.0, 1.0)
+                    )
+                    kept_mass_num = (
+                        target_probabilities.sum(dim=-1) * eval_mask
+                    ).sum()
+                else:
+                    # Algebraically the same quantity when the teacher sums to
+                    # one. Kept as the original expression so the unpruned path
+                    # stays bit-identical rather than merely equivalent.
+                    accept_probability = (1.0 - 0.5 * l1_per_token).clamp(0.0, 1.0)
             if self.dspark_l1_loss_alpha > 0:
                 l1_num = (l1_per_token * loss_weights).sum()
 
@@ -2385,16 +2461,33 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 predicted_ids, target_ids, eval_mask, block_index, total_blocks
             )
             if aligned_target_hidden is not None:
-                assert draft_probabilities is not None and teacher_ids is not None
+                assert teacher_ids is not None and target_logits is not None
                 teacher_agreement_num = (
                     (predicted_ids == teacher_ids).float() * eval_mask
                 ).sum()
-                teacher_top1_num = (
-                    target_probabilities.max(dim=-1).values * eval_mask
-                ).sum()
-                draft_top1_num = (
-                    draft_probabilities.max(dim=-1).values * eval_mask
-                ).sum()
+                if draft_probabilities is not None:
+                    # Eager path: read the probabilities already built, the
+                    # same arithmetic as before the fused kernel existed.
+                    # target_probabilities are the TRUE ones under pruning.
+                    teacher_top1 = target_probabilities.max(dim=-1).values
+                    draft_top1 = draft_probabilities.max(dim=-1).values
+                else:
+                    # Fused path: top-1 softmax probability without
+                    # materializing probabilities, exp(max - logsumexp) in fp32.
+                    teacher_log_z = (
+                        target_logits.float().logsumexp(dim=-1)
+                        if teacher_log_normalizer is None
+                        else teacher_log_normalizer.squeeze(-1)
+                    )
+                    teacher_top1 = torch.exp(
+                        target_logits.max(dim=-1).values - teacher_log_z
+                    )
+                    draft_top1 = torch.exp(
+                        draft_logits.max(dim=-1).values
+                        - draft_logits.float().logsumexp(dim=-1)
+                    )
+                teacher_top1_num = (teacher_top1 * eval_mask).sum()
+                draft_top1_num = (draft_top1 * eval_mask).sum()
                 valid_blocks = eval_mask.any(dim=-1).float()
                 accepted_expectation = (
                     accept_probability.detach() * eval_mask

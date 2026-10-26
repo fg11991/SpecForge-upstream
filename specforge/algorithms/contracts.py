@@ -247,6 +247,11 @@ class AlgorithmCapabilities:
     #: hard failure at model construction, and validation must reject it early.
     keeps_vocab_buffers_when_unpruned: bool = True
     allows_aux_layer_override: bool = False
+    #: ``training.dflash_teacher_metrics=false`` can drop the teacher-only
+    #: final hidden state from the streaming capture.
+    supports_teacher_metrics_opt_out: bool = False
+    #: The draft builder wires ``model.use_liger_kernel`` into its modules.
+    supports_liger_kernel: bool = False
 
     def __post_init__(self) -> None:
         attention_backends = _normalized_names(
@@ -265,6 +270,8 @@ class AlgorithmCapabilities:
             "supports_vocab_mapping",
             "keeps_vocab_buffers_when_unpruned",
             "allows_aux_layer_override",
+            "supports_teacher_metrics_opt_out",
+            "supports_liger_kernel",
         ):
             if not isinstance(getattr(self, field_name), bool):
                 raise TypeError(f"{field_name} must be a bool")

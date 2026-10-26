@@ -111,6 +111,7 @@ from specforge.offline_capture.reserved_indices import (
 )
 from specforge.utils import (
     get_local_device,
+    is_xpu,
     load_tokenizer,
     print_args_with_dots,
     print_with_rank,
@@ -1578,6 +1579,8 @@ class HiddenStatesGenerator:
 
 def main():
     args = parse_args()
+    if is_xpu():
+        args.sglang_attention_backend = "triton"
     if args.num_io_threads is None:
         cpu_cores = os.cpu_count() or 1
         args.num_io_threads = max(1, cpu_cores)

@@ -8,6 +8,7 @@ sequence, swinging about twice as wide as the rest and irreconcilable with its
 own components.
 """
 
+import contextlib
 import unittest
 from unittest import mock
 
@@ -44,6 +45,9 @@ class _Backend:
 
     def backward(self, loss, is_boundary=True):
         pass
+
+    def accumulation_context(self, *, is_boundary=True):
+        return contextlib.nullcontext()
 
     def step(self):
         self.steps += 1
@@ -102,7 +106,7 @@ class LossMetricWindowTest(unittest.TestCase):
         core = TrainerCore(
             _TermsStrategy([2.0, 2.0]), _Backend(), accumulation_steps=2
         )
-        with mock.patch.object(core, "_normalize_gradients"):
+        with mock.patch.object(core, "_normalize_gradients", return_value=None):
             result = None
             for _ in range(2):
                 result = core.train_step(batch=None)

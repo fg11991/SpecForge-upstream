@@ -138,3 +138,43 @@ class AdamWForeachTest(unittest.TestCase):
         multi.step()
         for a, b in zip(single.model_params, multi.model_params):
             torch.testing.assert_close(a.data, b.data, rtol=1e-6, atol=1e-7)
+
+    def _reload(self, saved_foreach, saved_fused, *, run_fused=None):
+        """Load a checkpoint whose param groups carry other kernel flags."""
+        from unittest import mock
+
+        _, source = _make()
+        source.step()
+        state = source.state_dict()
+        for group in state["optimizer_state_dict"]["param_groups"]:
+            group["foreach"] = saved_foreach
+            group["fused"] = saved_fused
+        _, target = _make()
+        target._adamw_fused = run_fused
+        # load_state_dict logs through print_on_rank0, which needs a rank.
+        with mock.patch("specforge.optimizer.print_on_rank0"):
+            target.load_state_dict(state)
+        return target
+
+    def test_load_keeps_this_runs_single_tensor_path(self):
+        for saved_foreach in (True, None, False):
+            for saved_fused in (True, None, False):
+                with self.subTest(foreach=saved_foreach, fused=saved_fused):
+                    target = self._reload(saved_foreach, saved_fused)
+                    for group in target.optimizer.param_groups:
+                        self.assertIs(group["foreach"], False)
+                        self.assertIsNone(group["fused"])
+                    for state in target.optimizer.state.values():
+                        self.assertEqual(state["step"].device.type, "cpu")
+                    target.model_params[0].grad = torch.ones_like(
+                        target.model_params[0]
+                    )
+                    target.step()
+
+    def test_load_into_a_fused_run_turns_foreach_off_for_fused(self):
+        for saved_foreach in (True, None, False):
+            with self.subTest(foreach=saved_foreach):
+                target = self._reload(saved_foreach, None, run_fused=True)
+                for group in target.optimizer.param_groups:
+                    self.assertIs(group["fused"], True)
+                    self.assertIsNone(group["foreach"])

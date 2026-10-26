@@ -33,11 +33,11 @@ MoE 草稿与专家并行、多种 hidden 抓取后端、词表裁剪，以及�
 
 | 目标模型 | 草稿 | 草稿 config | 训练配方 | 状态 |
 | --- | --- | --- | --- | --- |
-| **DeepSeek-V4-Flash** | 官方 MoE DSpark（3 stage × 256 专家，19.85B） | [`deepseek-v4-flash-dspark-moe.json`](./configs/deepseek-v4-flash-dspark-moe.json)、[`-block7`](./configs/deepseek-v4-flash-dspark-moe-block7.json) | [`deepseek-v4-flash-dspark-offline-npu.yaml`](./examples/configs/offline/colocated/deepseek-v4-flash-dspark-offline-npu.yaml) | ✅ 官方权重热启动 → EP8×DP8（8 机 64 卡）微调 → ModelSlim W8A8 → vLLM-Ascend 上机。430k 数据 6 epoch，领域集接受率 思考 60.9%→**67.9%**、非思考 69.4%→**72.0%**，通用集基本持平。[wiki](./my_docs/2026-09-18_DeepSeekV4-Flash_DSpark_昇腾微调适配_wiki.md) |
-| **Qwen3.6-27B** | dense DSpark，词表裁到 64k / 32k | 上游 `qwen3.6-27b-dspark.json` + `draft_vocab_size` | [`qwen3.6-27b-dspark-disaggregated.yaml`](./examples/configs/online/disaggregated/managed-local/qwen3.6-27b-dspark-disaggregated.yaml) | ✅ 离线与 online（disaggregated）都在 tige 上跑通。[训练实践](./my_docs/2026-08-11_Qwen3.6-27B_DSpark_昇腾训练实践.md)、[online 稳定性治理](./my_docs/2026-08-17_DSpark_Online训练_稳定性治理.md) |
-| **Qwen3.8-27B** | dense DSpark（24/4 头、head_dim 256），可选 64k 词表 | [`qwen3.8-27b-dspark.json`](./configs/qwen3.8-27b-dspark.json)、[`-draftvocab64k`](./configs/qwen3.8-27b-dspark-draftvocab64k.json) | [`qwen3.8-27b-dspark-offline-npu.yaml`](./examples/configs/offline/colocated/qwen3.8-27b-dspark-offline-npu.yaml) | ✅ 已训练；同分布 CoT 集 SpecAcc 53.0%、平均接受长度 4.71，与训练 τ 4.74 吻合（来源：2026-10-14 实测，训练分布 100 条 CoT prompt、step60000 checkpoint、vLLM-Ascend 温度 0，尚未成文）。🔍 官方 CoT 集比 Qwen3.6 低约 10 个百分点，仍在排查（训推一致性和 label 质量已排除） |
-| **Qwen3.8-Flash-Next**（`qwen4_exp`） | MoE DSpark，512 专家（13.0B，EP）/ 64 专家（2.0B，DP） | [`-moe512.json`](./configs/qwen3.8-flash-next-dspark-moe512.json)、[`-moe64.json`](./configs/qwen3.8-flash-next-dspark-moe64.json) | [`qwen3.8-flash-next-dspark-offline-npu.yaml`](./examples/configs/offline/colocated/qwen3.8-flash-next-dspark-offline-npu.yaml) | 🚧 代码适配和离线正确性测试已完成（A2 上用 hf 后端抓特征、从 MTP 层热启动），上机训练与接受率数据待补。[适配报告](./my_docs/2026-10-09_Qwen3.8-Flash-Next_DSpark_SpecForge适配报告.md) |
-| Qwen3-8B | dense DSpark，32k 词表 | [`qwen3-8b-dspark-draftvocab32k.json`](./configs/qwen3-8b-dspark-draftvocab32k.json) | [`qwen3-8b-dspark-draftvocab32k-offline.yaml`](./examples/configs/offline/colocated/qwen3-8b-dspark-draftvocab32k-offline.yaml) | 词表裁剪的参考配方 |
+| **DeepSeek-V4-Flash** | 官方 MoE DSpark（3 stage × 256 专家，19.85B） | [`deepseek-v4-flash-dspark-moe.json`](./configs/deepseek-v4-flash-dspark-moe.json)、[`-block7`](./configs/deepseek-v4-flash-dspark-moe-block7.json) | [`deepseek-v4-flash-dspark-moe-npu.yaml`](./examples/configs/offline/colocated/deepseek-v4-flash-dspark-moe-npu.yaml) | ✅ 官方权重热启动 → EP8×DP8（8 机 64 卡）微调 → ModelSlim W8A8 → vLLM-Ascend 上机。430k 数据 6 epoch，领域集接受率 思考 60.9%→**67.9%**、非思考 69.4%→**72.0%**，通用集基本持平。[wiki](./my_docs/2026-09-18_DeepSeekV4-Flash_DSpark_昇腾微调适配_wiki.md) |
+| **Qwen3.6-27B** | dense DSpark，词表裁到 64k / 32k | 上游 `qwen3.6-27b-dspark.json` + `draft_vocab_size` | [`qwen3.6-27b-dspark.yaml`](./examples/configs/online/disaggregated/managed-local/qwen3.6-27b-dspark.yaml) | ✅ 离线与 online（disaggregated）都在 tige 上跑通。[训练实践](./my_docs/2026-08-11_Qwen3.6-27B_DSpark_昇腾训练实践.md)、[online 稳定性治理](./my_docs/2026-08-17_DSpark_Online训练_稳定性治理.md) |
+| **Qwen3.8-27B** | dense DSpark（24/4 头、head_dim 256），可选 64k 词表 | [`qwen3.8-27b-dspark.json`](./configs/qwen3.8-27b-dspark.json)、[`-draftvocab64k`](./configs/qwen3.8-27b-dspark-draftvocab64k.json) | [`qwen3.8-27b-dspark-npu.yaml`](./examples/configs/offline/colocated/qwen3.8-27b-dspark-npu.yaml) | ✅ 已训练；同分布 CoT 集 SpecAcc 53.0%、平均接受长度 4.71，与训练 τ 4.74 吻合（来源：2026-10-14 实测，训练分布 100 条 CoT prompt、step60000 checkpoint、vLLM-Ascend 温度 0，尚未成文）。🔍 官方 CoT 集比 Qwen3.6 低约 10 个百分点，仍在排查（训推一致性和 label 质量已排除） |
+| **Qwen3.8-Flash-Next**（`qwen4_exp`） | MoE DSpark，512 专家（13.0B，EP）/ 64 专家（2.0B，DP） | [`-moe512.json`](./configs/qwen3.8-flash-next-dspark-moe512.json)、[`-moe64.json`](./configs/qwen3.8-flash-next-dspark-moe64.json) | [`qwen3.8-flash-next-dspark-npu.yaml`](./examples/configs/offline/colocated/qwen3.8-flash-next-dspark-npu.yaml) | 🚧 代码适配和离线正确性测试已完成（A2 上用 hf 后端抓特征、从 MTP 层热启动），上机训练与接受率数据待补。[适配报告](./my_docs/2026-10-09_Qwen3.8-Flash-Next_DSpark_SpecForge适配报告.md) |
+| Qwen3-8B | dense DSpark，32k 词表 | [`qwen3-8b-dspark-draftvocab32k.json`](./configs/qwen3-8b-dspark-draftvocab32k.json) | [`qwen3-8b-dspark-draftvocab32k.yaml`](./examples/configs/offline/colocated/qwen3-8b-dspark-draftvocab32k.yaml) | 词表裁剪的参考配方 |
 
 ---
 
@@ -147,8 +147,8 @@ torchrun --standalone --nproc_per_node 8 scripts/prepare_hidden_states.py \
   --sglang-attention-backend ascend --skip-vocab-mapping --minimum-valid-tokens 10
 
 # 3. 训练：机器相关的字段一律用点号 override，不改 YAML
-specforge train -c examples/configs/offline/colocated/qwen3.8-27b-dspark-offline-npu.yaml --plan   # 先看进程编排
-specforge train -c examples/configs/offline/colocated/qwen3.8-27b-dspark-offline-npu.yaml \
+specforge train -c examples/configs/offline/colocated/qwen3.8-27b-dspark-npu.yaml --plan   # 先看进程编排
+specforge train -c examples/configs/offline/colocated/qwen3.8-27b-dspark-npu.yaml \
   model.target_model_path=/path/to/target \
   data.hidden_states_path=./cache/hidden_states/run1 \
   output_dir=outputs/run1
@@ -216,12 +216,12 @@ SpecForge 是 SGLang 团队的投机解码训练框架，训练出的草稿模�
 
 | 方法 | 说明 | 示例配方 |
 | --- | --- | --- |
-| **[EAGLE3](https://arxiv.org/abs/2503.01840)** | 基于特征的自回归草稿；可选 [LK loss](https://arxiv.org/pdf/2602.23881) | [Online](./examples/configs/online/disaggregated/external/qwen3-8b-eagle3-disaggregated.yaml) / [Offline](./examples/configs/offline/colocated/qwen3-8b-eagle3-offline.yaml) |
-| **[P-EAGLE](https://arxiv.org/abs/2602.01469)** | 并行 EAGLE | [Online](./examples/configs/online/disaggregated/external/qwen3-8b-peagle-disaggregated.yaml) |
-| **EAGLE3.1** | 带 attention drift 的 EAGLE3 | [Online](./examples/configs/online/disaggregated/external/qwen3-30b-a3b-eagle3.1-online.yaml) |
-| **[DFlash](https://arxiv.org/abs/2602.06036)** | 块并行草稿；可选 [D-PACE](https://arxiv.org/abs/2605.18810) | [Online](./examples/configs/online/disaggregated/external/qwen3-8b-dflash-online.yaml) / [Disaggregated](./examples/configs/online/disaggregated/external/qwen3-8b-dflash-disaggregated.yaml) |
-| **[Domino](https://arxiv.org/html/2605.29707v1)** | DFlash + GRU logit 修正 | [Online](./examples/configs/online/disaggregated/external/qwen3-8b-domino-online.yaml) / [Disaggregated](./examples/configs/online/disaggregated/external/qwen3-8b-domino-disaggregated.yaml) |
-| **[DSpark](https://arxiv.org/abs/2607.05147)** | 置信度调度的半自回归块生成 | [Disaggregated](./examples/configs/online/disaggregated/external/qwen3-4b-dspark-disaggregated.yaml) |
+| **[EAGLE3](https://arxiv.org/abs/2503.01840)** | 基于特征的自回归草稿；可选 [LK loss](https://arxiv.org/pdf/2602.23881) | [Online](./examples/configs/online/disaggregated/external/qwen3-8b-eagle3.yaml) / [Offline](./examples/configs/offline/colocated/qwen3-8b-eagle3.yaml) |
+| **[P-EAGLE](https://arxiv.org/abs/2602.01469)** | 并行 EAGLE | [Online](./examples/configs/online/disaggregated/external/qwen3-8b-peagle.yaml) |
+| **EAGLE3.1** | 带 attention drift 的 EAGLE3 | [Online](./examples/configs/online/disaggregated/external/qwen3-30b-a3b-eagle3.1.yaml) |
+| **[DFlash](https://arxiv.org/abs/2602.06036)** | 块并行草稿；可选 [D-PACE](https://arxiv.org/abs/2605.18810) | [Online](./examples/configs/online/disaggregated/external/qwen3-8b-dflash.yaml) / [Disaggregated](./examples/configs/online/disaggregated/external/qwen3-8b-dflash-1server-dp4.yaml) |
+| **[Domino](https://arxiv.org/html/2605.29707v1)** | DFlash + GRU logit 修正 | [Online](./examples/configs/online/disaggregated/external/qwen3-8b-domino.yaml) / [Disaggregated](./examples/configs/online/disaggregated/external/qwen3-8b-domino-1server-dp4.yaml) |
+| **[DSpark](https://arxiv.org/abs/2607.05147)** | 置信度调度的半自回归块生成 | [Disaggregated](./examples/configs/online/disaggregated/external/qwen3-4b-dspark.yaml) |
 
 上游的文档、新闻与 SpecBundle 见 [上游仓库](https://github.com/sgl-project/SpecForge) 和
 [官方文档](https://docs.sglang.ai/SpecForge/)。
