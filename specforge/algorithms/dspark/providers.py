@@ -97,6 +97,14 @@ def resume_contract(_config, draft_model, training_model):
     )
     if scope != "all":
         contract["dspark_finetune_scope"] = str(scope)
+    # Recorded only for windowed drafts, so full-context checkpoints stay
+    # resumable; a windowed run cannot silently resume under another window.
+    window = getattr(draft_model, "fixed_context_window", None)
+    if window is not None and hasattr(draft_model, "context_window_align"):
+        contract["dspark_context_window"] = int(window)
+        contract["dspark_context_window_align"] = int(
+            draft_model.context_window_align
+        )
     contract.update(dflash_attention_resume_contract(draft_model))
     if getattr(draft_model.config, "is_causal", None) is True:
         contract["dspark_causal_block"] = True

@@ -1014,6 +1014,14 @@ class DFlashDraftModel(DraftVocabMappingMixin, Qwen3PreTrainedModel):
             return attention_mask
         implementation = self.config._attn_implementation
         if implementation not in ("eager", "sdpa", "flex_attention"):
+            if getattr(self, "fixed_context_window", None) is not None:
+                # A mask-free backend would read the whole context, and FA2's
+                # native per-query window is not this block-anchored one.
+                raise ValueError(
+                    "a block-anchored context window needs an explicit mask; "
+                    f"attention implementation {implementation!r} cannot apply "
+                    "it, use eager, sdpa or flex_attention"
+                )
             return None
         if is_causal is None:
             is_causal = getattr(self.config, "is_causal", None)
@@ -1046,6 +1054,20 @@ class DFlashDraftModel(DraftVocabMappingMixin, Qwen3PreTrainedModel):
             mask_builder = create_dflash_sdpa_mask
 
         masks = {}
+        fixed_context_window = getattr(self, "fixed_context_window", None)
+        if fixed_context_window is not None:
+            # Same block-anchored window as training (see DSparkDraftModel).
+            masks[FULL_ATTENTION] = mask_builder(
+                **mask_args,
+                sliding_window=int(fixed_context_window),
+                is_causal=is_causal,
+                include_anchor_context=bool(
+                    getattr(self, "include_anchor_context", False)
+                ),
+                parallel_draft_visibility=True,
+                window_align=int(getattr(self, "context_window_align", 1)),
+            )
+            return masks
         if FULL_ATTENTION in self.layer_types:
             # A bidirectional full layer sees every key, so it needs no mask.
             full_causal = resolve_dflash_is_causal(is_causal, FULL_ATTENTION)

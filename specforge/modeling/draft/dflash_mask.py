@@ -17,12 +17,36 @@ def resolve_dflash_is_causal(is_causal: Optional[bool], layer_type: str) -> bool
     return layer_type == "sliding_attention"
 
 
+def dflash_context_window_start(context_limit, window: int, align: int = 1):
+    """First context position a fixed-window block may read.
+
+    The window ends at ``context_limit`` (exclusive). Serving crops the draft's
+    block table to whole kernel blocks, so the start is rounded down to a
+    multiple of ``align``; ``align=1`` is the exact window. Works on ints and
+    tensors alike.
+    """
+
+    lower = context_limit - window
+    if align == 1:
+        return lower
+    if isinstance(lower, torch.Tensor):
+        lower = lower.clamp(min=0)
+    else:
+        lower = max(lower, 0)
+    return (lower // align) * align
+
+
 def _check_parallel_draft_visibility(
     parallel_draft_visibility: bool,
     sliding_window: Optional[int],
     is_causal: Optional[bool],
+    window_align: int = 1,
 ) -> None:
+    if window_align < 1:
+        raise ValueError("window_align must be >= 1")
     if not parallel_draft_visibility:
+        if window_align != 1:
+            raise ValueError("window_align requires parallel_draft_visibility")
         return
     if sliding_window is None:
         raise ValueError("parallel_draft_visibility requires a sliding_window")
@@ -43,19 +67,22 @@ def create_dflash_sdpa_mask(
     is_causal: Optional[bool] = None,
     include_anchor_context: bool = False,
     parallel_draft_visibility: bool = False,
+    window_align: int = 1,
 ):
     """Construct a full or sliding dense boolean DFlash mask.
 
     ``include_anchor_context`` lets a block see the anchor's own context row.
     ``parallel_draft_visibility`` is DeepSeek-V4 DSpark's fixed window: every
     query of a block sees the same ``sliding_window`` context rows ending at
-    the anchor, and the whole block bidirectionally.
+    the anchor, and the whole block bidirectionally. ``window_align`` rounds
+    that window's start down to a multiple of it (see
+    ``dflash_context_window_start``).
     """
 
     if sliding_window is not None and sliding_window <= 0:
         raise ValueError("sliding_window must be > 0")
     _check_parallel_draft_visibility(
-        parallel_draft_visibility, sliding_window, is_causal
+        parallel_draft_visibility, sliding_window, is_causal, window_align
     )
     is_causal = resolve_dflash_is_causal(
         is_causal,
@@ -81,7 +108,9 @@ def create_dflash_sdpa_mask(
     mask_context = (kv_indices < S) & (kv_indices < context_limit)
     if sliding_window is not None:
         if parallel_draft_visibility:
-            context_lower_bound = context_limit - sliding_window
+            context_lower_bound = dflash_context_window_start(
+                context_limit, sliding_window, window_align
+            )
         else:
             # The current draft token occupies one slot in the window.
             context_lower_bound = (
@@ -118,6 +147,7 @@ def create_dflash_block_mask(
     is_causal: Optional[bool] = None,
     include_anchor_context: bool = False,
     parallel_draft_visibility: bool = False,
+    window_align: int = 1,
     **kwargs,
 ):
     """Construct a full or sliding Flex Attention mask for DFlash.
@@ -128,7 +158,7 @@ def create_dflash_block_mask(
     if sliding_window is not None and sliding_window <= 0:
         raise ValueError("sliding_window must be > 0")
     _check_parallel_draft_visibility(
-        parallel_draft_visibility, sliding_window, is_causal
+        parallel_draft_visibility, sliding_window, is_causal, window_align
     )
     is_causal = resolve_dflash_is_causal(
         is_causal,
@@ -148,7 +178,9 @@ def create_dflash_block_mask(
         mask_context = is_context & (kv_idx < context_limit)
         if sliding_window is not None:
             if parallel_draft_visibility:
-                context_lower_bound = context_limit - sliding_window
+                context_lower_bound = dflash_context_window_start(
+                    context_limit, sliding_window, window_align
+                )
             else:
                 # The current draft token occupies one slot in the window.
                 context_lower_bound = anchor_pos + q_block_offset - (sliding_window - 1)

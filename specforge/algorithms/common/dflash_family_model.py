@@ -782,6 +782,9 @@ class OnlineDFlashModel(nn.Module):
                 ),
                 parallel_draft_visibility=True,
                 sliding_window=int(self.draft_model.fixed_context_window),
+                window_align=int(
+                    getattr(self.draft_model, "context_window_align", 1)
+                ),
             )
         if (
             self.attention_backend == "flex_attention"

@@ -333,6 +333,14 @@ def build_markov_head(config, dspark_config: dict) -> Optional[nn.Module]:
     raise ValueError(f"Unsupported markov_head_type: {markov_head_type!r}")
 
 
+def _positive_int(name: str, value) -> int:
+    """Accept only a positive int; bools, floats and strings are config typos."""
+
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
 @register_draft
 class DSparkDraftModel(DFlashDraftModel):
     """DFlash backbone with DSpark Markov/confidence heads."""
@@ -370,6 +378,44 @@ class DSparkDraftModel(DFlashDraftModel):
             )
         config.dflash_config = dflash_config
         super().__init__(config)
+        self._init_context_window(config, dflash_config)
+
+    def _init_context_window(self, config, dflash_config: dict) -> None:
+        """Opt into a block-anchored context window (DeepSeek-V4 DSpark style).
+
+        With ``dflash_config.context_window = W`` every query of a block reads
+        the same context ``[start, anchor)``, where ``start`` is ``anchor - W``
+        rounded down to ``context_window_align``, and its own block
+        bidirectionally. The rounding mirrors serving, which crops the draft's
+        block table to whole kernel blocks. Unset keeps the full context.
+        """
+
+        window = dflash_config.get("context_window")
+        align = dflash_config.get("context_window_align")
+        if window is None:
+            if align is not None:
+                raise ValueError(
+                    "dflash_config.context_window_align requires "
+                    "dflash_config.context_window"
+                )
+            return
+        window = _positive_int("dflash_config.context_window", window)
+        align = 1 if align is None else (
+            _positive_int("dflash_config.context_window_align", align)
+        )
+        if self.sliding_window is not None:
+            raise ValueError(
+                "dflash_config.context_window cannot be combined with "
+                "sliding_attention layers"
+            )
+        if getattr(config, "is_causal", None):
+            raise ValueError(
+                "dflash_config.context_window keeps each block bidirectional; "
+                "it cannot be combined with is_causal=true"
+            )
+        self.fixed_context_window = window
+        self.context_window_align = align
+        self.include_anchor_context = False
 
     def _sample_draft_tokens(
         self,

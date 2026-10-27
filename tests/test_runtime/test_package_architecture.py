@@ -722,6 +722,7 @@ class TestPackageArchitecture(unittest.TestCase):
                 "qwen3.6-27b-dspark.json",
                 "qwen3.8-27b-dspark.json",
                 "qwen3.8-27b-dspark-draftvocab64k.json",
+                "qwen3.8-27b-dspark-draftvocab64k-ctxwin4096.json",
                 "qwen3.8-flash-next-dspark-moe512.json",
                 "qwen3.8-flash-next-dspark-moe64.json",
             },
