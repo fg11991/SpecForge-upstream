@@ -731,6 +731,53 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
                 strategy_kwargs=changed_optional_runtime,
             )
 
+    def test_resume_rejects_an_opt_in_semantic_the_run_drops(self):
+        from specforge.algorithms.common.providers import StepRuntimeConfig
+
+        workdir = tempfile.mkdtemp(prefix="trainer_resume_dropped_key_")
+        feat_dir = _write_feature_files(os.path.join(workdir, "features"), n=4)
+
+        def runtime(**contract):
+            return StepRuntimeConfig(
+                options={},
+                resume_contract={"eagle3_test_objective": 0.8, **contract},
+                allowed_missing_checkpoint_keys=frozenset(),
+            )
+
+        source, _, _ = self._make_trainer(
+            os.path.join(workdir, "source"),
+            feat_dir=feat_dir,
+            max_steps=1,
+            strategy_kwargs=runtime(eagle3_opt_in_window=4096),
+        )
+        self.assertEqual(source.fit(), 1)
+        checkpoint = os.path.realpath(os.path.join(workdir, "source", "rz-latest"))
+
+        # The checkpoint opted in; a run without the semantic must not resume.
+        with self.assertRaisesRegex(ValueError, "algorithm_resume_keys="):
+            self._make_trainer(
+                os.path.join(workdir, "dropped"),
+                feat_dir=feat_dir,
+                max_steps=2,
+                resume_from=checkpoint,
+                strategy_kwargs=runtime(),
+            )
+
+        # A checkpoint written before the key set existed keeps resuming.
+        state_path = os.path.join(checkpoint, "training_state.pt")
+        state = torch.load(state_path, map_location="cpu", weights_only=False)
+        del state["algorithm_resume_keys"]
+        del state["eagle3_opt_in_window"]
+        torch.save(state, state_path)
+        legacy, _, _ = self._make_trainer(
+            os.path.join(workdir, "legacy"),
+            feat_dir=feat_dir,
+            max_steps=2,
+            resume_from=checkpoint,
+            strategy_kwargs=runtime(),
+        )
+        self.assertEqual(legacy._controller.global_step, 1)
+
     def test_direct_builder_requires_bound_provenance_for_omitted_embedding(self):
         from types import SimpleNamespace
 

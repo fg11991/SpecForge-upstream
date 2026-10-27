@@ -292,6 +292,7 @@ class DomainTrainerWiringTest(unittest.TestCase):
                 "expert_parallel_size": 1,
                 "sp_ulysses_size": 1,
                 "sp_ring_size": 1,
+                "algorithm_resume_keys": (),
             },
         )
 

@@ -291,6 +291,13 @@ class Trainer:
             **algorithm_checkpoint_extra,
             **explicit_checkpoint_extra,
         }
+        # The resume loop compares only the keys this run records, so a key the
+        # checkpoint carries but this run omits (an opt-in semantic switched
+        # off) would pass unchecked. Recording the key set closes that gap;
+        # checkpoints written before it carry no set and skip the comparison.
+        standard_checkpoint_extra["algorithm_resume_keys"] = tuple(
+            sorted(algorithm_checkpoint_extra)
+        )
         reserved = standard_checkpoint_extra.keys() & custom_checkpoint_extra.keys()
         if reserved:
             raise ValueError(
