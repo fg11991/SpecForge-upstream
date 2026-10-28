@@ -1,0 +1,130 @@
+diff --git a/specforge/offline_capture/sglang_backend/capture.py b/specforge/offline_capture/sglang_backend/capture.py
+index e3c878e..030429b 100644
+--- a/specforge/offline_capture/sglang_backend/capture.py
++++ b/specforge/offline_capture/sglang_backend/capture.py
+@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
+ 
+ 
+ 
+-def _widen_max_total_tokens_for_hybrid_swa(server_args: ServerArgs) -> None:
++def _needed_max_total_tokens_for_hybrid_swa(server_args: ServerArgs) -> Optional[int]:
+     """Size the KV pool by the SWA sub-pool, not by the full pool.
+ 
+     Offline preparation sizes ``max_total_tokens`` as one batch's worth of
+@@ -56,12 +56,18 @@ def _widen_max_total_tokens_for_hybrid_swa(server_args: ServerArgs) -> None:
+     to whole pages.  ``ModelRunner`` still takes ``min(profiled, requested)``,
+     so this only ever raises the ceiling, never the floor: a target whose
+     profile cannot back the wider pool keeps its profiled size.
++
++    Returns the widened size, or ``None`` when the request already fits. The
++    caller feeds it to a fresh ``ServerArgs`` instead of assigning it here:
++    SGLang 0.5.18 freezes ``server_args`` once resolved and rejects the
++    assignment, while ``swa_full_tokens_ratio`` and ``page_size`` are only
++    readable from an already-resolved instance.
+     """
+ 
+     ratio = getattr(server_args, "swa_full_tokens_ratio", None)
+     requested = getattr(server_args, "max_total_tokens", None)
+     if not requested or not ratio or not 0 < ratio < 1:
+-        return
++        return None
+ 
+     # SGLang sizes the sub-pool as floor(full * ratio / page) * page, so asking
+     # for one extra page of SWA capacity absorbs that truncation: DeepSeek-V4's
+@@ -71,7 +77,7 @@ def _widen_max_total_tokens_for_hybrid_swa(server_args: ServerArgs) -> None:
+     needed = math.ceil((requested + page_size) / ratio)
+     needed = math.ceil(needed / page_size) * page_size
+     if needed <= requested:
+-        return
++        return None
+ 
+     logger.info(
+         "hybrid sliding-window target: raising max_total_tokens %d -> %d so the "
+@@ -81,7 +87,7 @@ def _widen_max_total_tokens_for_hybrid_swa(server_args: ServerArgs) -> None:
+         ratio,
+         page_size,
+     )
+-    server_args.max_total_tokens = needed
++    return needed
+ # SGLang capture hooks tried in order for each capture method. K3-class targets
+ # expose a native DSpark hook; dense targets serve the same auxiliary
+ # hidden-state layout through the DFlash hook, so DSpark falls back to it.
+@@ -108,18 +114,24 @@ class OfflineSGLangCaptureBackend:
+         **kwargs,
+     ) -> "OfflineSGLangCaptureBackend":
+         tp_size = dist.get_world_size(get_tp_group())
+-        server_args = ServerArgs(
+-            model_path=pretrained_model_name_or_path,
+-            trust_remote_code=trust_remote_code,
+-            dtype=torch_dtype if torch_dtype is not None else "auto",
+-            enable_return_hidden_states=True,
+-            disable_cuda_graph=True,
+-            chunked_prefill_size=-1,
+-            tp_size=tp_size,
+-            pp_size=1,
+-            **kwargs,
+-        )
+-        _widen_max_total_tokens_for_hybrid_swa(server_args)
++
++        def _server_args(**overrides) -> ServerArgs:
++            return ServerArgs(
++                model_path=pretrained_model_name_or_path,
++                trust_remote_code=trust_remote_code,
++                dtype=torch_dtype if torch_dtype is not None else "auto",
++                enable_return_hidden_states=True,
++                disable_cuda_graph=True,
++                chunked_prefill_size=-1,
++                tp_size=tp_size,
++                pp_size=1,
++                **{**kwargs, **overrides},
++            )
++
++        server_args = _server_args()
++        needed = _needed_max_total_tokens_for_hybrid_swa(server_args)
++        if needed is not None:
++            server_args = _server_args(max_total_tokens=needed)
+ 
+         tp_rank = dist.get_rank(get_tp_group())
+         attn_tp_rank, attn_tp_size, attn_dp_rank, attn_dp_size = (
+diff --git a/tests/test_offline_capture/test_sglang_backend_versions.py b/tests/test_offline_capture/test_sglang_backend_versions.py
+index edb9bb6..dcbc9c2 100644
+--- a/tests/test_offline_capture/test_sglang_backend_versions.py
++++ b/tests/test_offline_capture/test_sglang_backend_versions.py
+@@ -91,7 +91,11 @@ class BackendApiTest(unittest.TestCase):
+         for path in (BACKEND_DIR / "capture.py", BACKEND_DIR / "v0514" / "capture.py"):
+             with self.subTest(path=path.parent.name):
+                 source = path.read_text(encoding="utf-8")
+-                self.assertIn("_widen_max_total_tokens_for_hybrid_swa(server_args)", source)
++                # Both backends still size the pool by the SWA sub-pool; only
++                # the way the result is applied differs. 0.5.14 assigns it to
++                # the resolved server_args, which 0.5.18 forbids, so there the
++                # widened size travels into a fresh ServerArgs instead.
++                self.assertIn("max_total_tokens_for_hybrid_swa(server_args)", source)
+                 self.assertIn("server_args.disable_radix_cache", source)
+                 self.assertIn("set_dflash_layers_to_capture", source)
+ 
+diff --git a/tests/test_offline_capture/test_sglang_capture_hooks.py b/tests/test_offline_capture/test_sglang_capture_hooks.py
+index f9b7c62..e3692ed 100644
+--- a/tests/test_offline_capture/test_sglang_capture_hooks.py
++++ b/tests/test_offline_capture/test_sglang_capture_hooks.py
+@@ -141,8 +141,18 @@ class _CaptureHooksCases:
+         return types.SimpleNamespace(**defaults)
+ 
+     def _widen(self, server_args):
+-        self.capture_module._widen_max_total_tokens_for_hybrid_swa(server_args)
+-        return server_args.max_total_tokens
++        # These cases run against both backends. 0.5.14 may assign the widened
++        # size to server_args; 0.5.18 must not, because a resolved server_args
++        # is read-only there, so it reports the size and returns None when the
++        # request already fits. Either way the effective size is what matters.
++        report = getattr(
++            self.capture_module, "_needed_max_total_tokens_for_hybrid_swa", None
++        )
++        if report is None:
++            self.capture_module._widen_max_total_tokens_for_hybrid_swa(server_args)
++            return server_args.max_total_tokens
++        needed = report(server_args)
++        return server_args.max_total_tokens if needed is None else needed
+ 
+     def _swa_pool(self, full, ratio, page):
+         """Reproduce SGLang's sub-pool sizing: floor(full * ratio / page) * page."""
