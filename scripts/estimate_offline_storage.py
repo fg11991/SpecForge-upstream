@@ -33,7 +33,7 @@ the new files directly.
 Usage:
 python scripts/estimate_offline_storage.py \
     --tokenizer-path /path/to/DeepSeek-V4-Flash-w8a8 \
-    --draft-model-config configs/deepseek-v4-flash-dspark-moe.json \
+    --draft-model-config configs/deepseek-v4-flash-dspark.json \
     --chat-template deepseek-v4 \
     --data-path cot.jsonl nocot.jsonl \
     --last-turn-data-path trace.jsonl \
@@ -101,7 +101,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     capture.add_argument("--trust-remote-code", action="store_true")
     capture.add_argument(
         "--draft-model-config",
-        default="configs/deepseek-v4-flash-dspark-moe.json",
+        default="configs/deepseek-v4-flash-dspark.json",
         help="Supplies dflash_config.target_layer_ids and hidden_size.",
     )
     capture.add_argument(

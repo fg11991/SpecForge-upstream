@@ -122,16 +122,26 @@ each read through the next layer's gated read of the 4-stream residual. The
 features come from `scripts/prepare_hidden_states.py --target-backend hf`,
 since no serving engine runs this target on A2.
 
-`deepseek-v4-flash-dspark.yaml` trains a DSpark drafter for
-DeepSeek-V4-Flash-0731 from scratch on ShareGPT, with external capture
-servers. Its
-[runbook](../../docs/recipes/deepseek-v4-flash-dspark-disaggregated.md)
-covers the v0.5.18 SGLang capture patch and the bundled `deepseek-v4-official` chat
-template (the checkpoint ships no Jinja template). It is a different, dense
-drafter (`configs/deepseek-v4-flash-dspark.json`) from the official MoE drafter
-the Ascend recipe `offline/colocated/deepseek-v4-flash-dspark-moe-npu.yaml`
-fine-tunes (`configs/deepseek-v4-flash-dspark-moe.json`, chat template
-`deepseek-v4`, which renders requests the way vLLM serves them).
+All DeepSeek-V4-Flash DSpark recipes continue the released **three-stage MoE**
+drafter. `configs/deepseek-v4-flash-dspark.json` is the original default name;
+`configs/deepseek-v4-flash-dspark-moe.json` is an identical compatibility name.
+Both capture target layers `[40,41,42]` (width 12288) and use draft block size 5.
+The explicit `-moe-block7.json` variant retains those layers and architecture.
+
+Use `offline/colocated/deepseek-v4-flash-dspark-moe-npu.yaml` on Ascend.
+The old `deepseek-v4-flash-dspark-offline-npu.yaml` path links to it for existing
+launch scripts. Online `deepseek-v4-flash-dspark.yaml` and its AMD variant also
+set `draft_checkpoint_path`, eager attention and CPU optimizer offload. Online
+consumers support DP only: each of the four ranks holds the full MoE draft
+(EP=1), requiring device memory and host RAM sized for that model. Capture
+resources are separate. Ascend expert sharding uses the offline EP=8 recipe. The
+[runbook](../../docs/recipes/deepseek-v4-flash-dspark-disaggregated.md) describes
+the capture setup; these revised online MoE recipes still need hardware validation.
+All use `deepseek-v4` chat encoding, consistent with the existing Ascend recipe.
+
+Do not reuse five-layer `[1,11,21,31,41]` features from the previous dense default.
+Regenerate into a new directory using the restored config; switching branches
+alone cannot change existing hidden-state files.
 
 `qwen3.8-27b-dflash2.yaml` (external services, two nodes) and
 its managed-local siblings `qwen3.8-27b-dflash2-4server-dp4.yaml`

@@ -457,7 +457,7 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--draft-config",
         type=Path,
-        default=Path("configs/deepseek-v4-flash-dspark-moe.json"),
+        default=Path("configs/deepseek-v4-flash-dspark.json"),
     )
     parser.add_argument("--metadata-only", action="store_true")
     parser.add_argument(

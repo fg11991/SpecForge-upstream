@@ -41,7 +41,7 @@ torchrun --nproc_per_node=8 \
     --tp-size 8 \
     --batch-size 8 \
     --strategy dspark \
-    --draft-model-config configs/deepseek-v4-flash-dspark-moe.json
+    --draft-model-config configs/deepseek-v4-flash-dspark.json
 
 To add a new dataset to a feature directory whose old features are partly kept
 (continued training), delete the old features you no longer want, declare the

@@ -654,23 +654,27 @@ class TestDeepseekV4ConfigContract(unittest.TestCase):
         )
 
     def test_shipped_config_json_round_trips(self):
-        path = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
-            "configs",
+        for filename in (
+            "deepseek-v4-flash-dspark.json",
             "deepseek-v4-flash-dspark-moe.json",
-        )
-        with open(path, encoding="utf-8") as stream:
-            payload = json.load(stream)
+        ):
+            with self.subTest(config=filename):
+                path = os.path.join(
+                    os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
+                    "configs",
+                    filename,
+                )
+                with open(path, encoding="utf-8") as stream:
+                    payload = json.load(stream)
 
-        config = _draft_config_from_dict(dict(payload))
+                config = _draft_config_from_dict(dict(payload))
 
-        self.assertEqual(
-            config.max_position_embeddings, payload["max_position_embeddings"]
-        )
-        self.assertEqual(config.dspark_num_layers, payload["dspark_num_layers"])
-        self.assertEqual(
-            config.dspark_target_layer_ids, payload["dspark_target_layer_ids"]
-        )
+                self.assertIsInstance(config, DeepseekV4DSparkConfig)
+                self.assertEqual(
+                    config.max_position_embeddings, payload["max_position_embeddings"]
+                )
+                self.assertEqual(config.dspark_num_layers, 3)
+                self.assertEqual(config.dspark_target_layer_ids, [40, 41, 42])
 
     def test_target_quantization_config_is_not_inherited_by_the_drafter(self):
         payload = tiny_config().to_dict()

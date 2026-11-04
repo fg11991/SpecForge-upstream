@@ -27,6 +27,16 @@ class ExampleLaunchTopologyTest(unittest.TestCase):
         )
         for filename, path in _recipes().items():
             with self.subTest(config=filename):
+                # Preserve the original DSV4 launch path without duplicating
+                # the canonical offline recipe.
+                if filename == "deepseek-v4-flash-dspark-offline-npu.yaml":
+                    self.assertTrue(path.is_symlink())
+                    self.assertEqual(
+                        path.resolve(),
+                        EXAMPLE_CONFIG_DIR
+                        / "offline/colocated/deepseek-v4-flash-dspark-moe-npu.yaml",
+                    )
+                    path = path.resolve()
                 payload = yaml.safe_load(path.read_text())
                 data = payload["data"]
                 mode = (
