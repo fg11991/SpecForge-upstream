@@ -502,7 +502,10 @@ class DataSource:
 # Parser behaviour the CLI cannot express. Bump a template's entry whenever its
 # rendering or loss mask changes, so processed-dataset caches written by the
 # old code are never reused.
-_RENDERER_VERSIONS = {"deepseek-v4": "vllm-encoder-v2"}
+_RENDERER_VERSIONS = {
+    "deepseek-v4": "vllm-encoder-v2",
+    "qwen3.8-trace": "verbatim-system-v1",
+}
 
 DATASET_MANIFEST_NAME = "dataset_manifest.json"
 PRINTED_SAMPLES_PER_SOURCE = 5

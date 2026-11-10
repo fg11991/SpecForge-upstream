@@ -28,7 +28,7 @@ import re
 import unittest
 import warnings
 
-from specforge.data.parse import ThinkingParser
+from specforge.data.parse import Qwen38TraceParser, ThinkingParser
 from specforge.data.template import TEMPLATE_REGISTRY
 
 TEMPLATE_PATH = os.path.join(
@@ -401,6 +401,29 @@ class ParsedLossMaskMixin:
 
 
 class Qwen38TraceTest(unittest.TestCase):
+    def test_verbatim_system_with_rendered_tools_is_in_context_once(self):
+        import json
+
+        tokenizer = byte_tokenizer()
+        parser = Qwen38TraceParser(tokenizer, TEMPLATE_REGISTRY.get("qwen3.8-trace"))
+        body = "custom instructions\r\r\n---[CACHE_BOUNDARY]---\nend of system"
+        messages = [{"role": "system", "content": body}, *SINGLE_TURN]
+        expected = render(messages, tools=TOOLS, enable_thinking=True)
+        source = expected.split("<|im_end|>", 1)[0].removeprefix("<|im_start|>system\n")
+        raw = [{"role": "system", "content": source}, *SINGLE_TURN]
+        ids, mask = parser.parse(raw, max_length=32000, tool=TOOLS)
+        self.assertEqual(expected, tokenizer.decode(ids))
+        self.assertIn(source, tokenizer.decode(ids[~mask.bool()]))
+        self.assertEqual(raw[0]["content"], source)
+        extra = {
+            "type": "function",
+            "function": {"name": "additional", "parameters": {}},
+        }
+        with_extra = parser.apply_chat_template(raw, [*TOOLS, extra])
+        self.assertEqual(with_extra.count(json.dumps(extra["function"]["name"])), 1)
+        self.assertEqual(with_extra.count(json.dumps(TOOLS[0]["function"]["name"])), 1)
+        self.assertIn(body, with_extra)
+
     def test_consecutive_assistants_keep_distinct_supervised_spans(self):
         tokenizer = byte_tokenizer()
         turns = [

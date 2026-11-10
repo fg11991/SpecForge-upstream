@@ -43,6 +43,7 @@ from .parse import (
     GeneralParser,
     GLMParser,
     HarmonyParser,
+    Qwen38TraceParser,
     ThinkingParser,
 )
 from .template import TEMPLATE_REGISTRY, ChatTemplate
@@ -148,6 +149,8 @@ def preprocess_conversations(
         parser = GeneralParser(tokenizer, chat_template)
     elif chat_template.parser_type == "thinking":
         parser = ThinkingParser(tokenizer, chat_template)
+    elif chat_template.parser_type == "qwen3.8-trace":
+        parser = Qwen38TraceParser(tokenizer, chat_template)
     elif chat_template.parser_type == "deepseek-v4":
         parser = DeepSeekV4Parser(tokenizer, chat_template)
     elif chat_template.parser_type == "glm":

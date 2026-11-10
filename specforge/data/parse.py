@@ -17,6 +17,7 @@ __all__ = [
     "GeneralParser",
     "GLMParser",
     "HarmonyParser",
+    "Qwen38TraceParser",
     "ThinkingParser",
 ]
 
@@ -566,6 +567,54 @@ class ThinkingParser(GeneralParser):
         return super().parse(
             conversation, max_length, preformatted, train_only_last_turn, tool, **kwargs
         )
+
+
+class Qwen38TraceParser(ThinkingParser):
+    """Render verbatim trace system prompts that may already contain Qwen's preamble."""
+
+    xhigh_preamble = (
+        "Reasoning effort is set to xhigh. Please think carefully through the task, "
+        "validate key assumptions, consider plausible alternatives, and prioritize "
+        "correctness, consistency, and clarity in the final answer."
+    )
+
+    def apply_chat_template(self, messages, tool, **kwargs):
+        if messages and messages[0]["role"] == "system":
+            content = messages[0]["content"]
+            # The tokenizer reinserts this line at the front for xhigh. Only
+            # adjust the render-time copy, retaining every custom instruction.
+            first, _, rest = content.partition("\n")
+            if (
+                first.rstrip("\r") == self.xhigh_preamble
+                and kwargs.get("enable_thinking", True)
+                and kwargs.get("reasoning_effort", "xhigh") == "xhigh"
+            ):
+                messages = [{**messages[0], "content": rest}, *messages[1:]]
+
+            # The source may contain the same schemas both inline and in tools.
+            # Keep the original section and render only additional definitions.
+            if tool and "<tools>" in content:
+                block = re.search(r"(?ms)^<tools>\s*(?=[{\[])(.*?)</tools>", content)
+                if block:
+                    body = block[1].strip()
+                    embedded = []
+                    decoder = json.JSONDecoder()
+                    try:
+                        while body:
+                            obj, end = decoder.raw_decode(body)
+                            for entry in obj if isinstance(obj, list) else [obj]:
+                                if (
+                                    isinstance(entry, dict)
+                                    and "function" not in entry
+                                    and "name" in entry
+                                ):
+                                    entry = {"type": "function", "function": entry}
+                                embedded.append(entry)
+                            body = body[end:].lstrip()
+                    except ValueError:
+                        embedded = []
+                    tool = [t for t in tool if t not in embedded]
+        return super().apply_chat_template(messages, tool, **kwargs)
 
 
 class DeepSeekV4OfficialParser(ThinkingParser):

@@ -503,7 +503,7 @@ TEMPLATE_REGISTRY.register(
 TEMPLATE_REGISTRY.register(
     name="qwen3.8-trace",
     template=TEMPLATE_REGISTRY.get("qwen3.8").model_copy(
-        update={"allow_consecutive_assistant": True}
+        update={"allow_consecutive_assistant": True, "parser_type": "qwen3.8-trace"}
     ),
 )
 
