@@ -24,6 +24,7 @@ class ChatTemplate(BaseModel):
     assistant_pattern_type: str = "general"
     # None preserves the tokenizer default; booleans explicitly select a mode.
     enable_thinking: Optional[bool] = None
+    allow_consecutive_assistant: bool = False
     ignore_token: Optional[List[str]] = None
 
 
@@ -495,6 +496,14 @@ TEMPLATE_REGISTRY.register(
         end_of_turn_token="<|im_end|>\n",
         parser_type="thinking",
         enable_thinking=True,
+    ),
+)
+
+# Qwen's Jinja supports adjacent assistant turns in agent traces.
+TEMPLATE_REGISTRY.register(
+    name="qwen3.8-trace",
+    template=TEMPLATE_REGISTRY.get("qwen3.8").model_copy(
+        update={"allow_consecutive_assistant": True}
     ),
 )
 

@@ -252,6 +252,9 @@ class GeneralParser(Parser):
                 )
                 conversation = conversation[1:]
 
+            assistant_predecessors = {"user", "tool"}
+            if self.chat_template.allow_consecutive_assistant:
+                assistant_predecessors.add("assistant")
             for j, sentence in enumerate(conversation):
                 role = sentence["role"]
                 if j == 0:
@@ -267,7 +270,7 @@ class GeneralParser(Parser):
                             f"A 'tool' message must follow an 'assistant' or 'tool' message, but was preceded by '{prev_role}'. Conversation truncated."
                         )
                         break
-                    if role == "assistant" and prev_role not in ["user", "tool"]:
+                    if role == "assistant" and prev_role not in assistant_predecessors:
                         warnings.warn(
                             f"An 'assistant' message must follow a 'user' or 'tool' message, but was preceded by '{prev_role}'. Conversation truncated."
                         )

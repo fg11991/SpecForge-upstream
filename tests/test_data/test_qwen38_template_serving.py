@@ -26,6 +26,7 @@ import hashlib
 import os
 import re
 import unittest
+import warnings
 
 from specforge.data.parse import ThinkingParser
 from specforge.data.template import TEMPLATE_REGISTRY
@@ -397,6 +398,36 @@ class ParsedLossMaskMixin:
 
     def test_tool_calling_trajectory(self):
         self.check(TOOL_TURNS, tools=TOOLS)
+
+
+class Qwen38TraceTest(unittest.TestCase):
+    def test_consecutive_assistants_keep_distinct_supervised_spans(self):
+        tokenizer = byte_tokenizer()
+        turns = [
+            {"role": "user", "content": "query"},
+            {"role": "assistant", "reasoning_content": "r1", "content": "first"},
+            {"role": "assistant", "reasoning_content": "r2", "content": "second"},
+            {"role": "user", "content": "<tool_response>context</tool_response>"},
+            {"role": "assistant", "reasoning_content": "r3", "content": "last"},
+        ]
+        parser = ThinkingParser(tokenizer, TEMPLATE_REGISTRY.get("qwen3.8-trace"))
+        for last_only in (False, True):
+            ids, mask = parser.parse(
+                turns, max_length=4096, train_only_last_turn=last_only
+            )
+            self.assertEqual(tokenizer.decode(ids), render(turns, enable_thinking=True))
+            targets = turns[-1:] if last_only else [turns[i] for i in (1, 2, 4)]
+            self.assertEqual(
+                tokenizer.decode(ids[mask.bool()]),
+                "".join(generation(turn) + "\n" for turn in targets),
+            )
+
+        legacy = ThinkingParser(tokenizer, TEMPLATE_REGISTRY.get("qwen3.8"))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            ids, _ = legacy.parse(turns, max_length=4096)
+        self.assertTrue(any("Conversation truncated" in str(w.message) for w in caught))
+        self.assertEqual(tokenizer.decode(ids), render(turns[:2], enable_thinking=True))
 
 
 class Qwen38ParsedLossMaskTest(ParsedLossMaskMixin, unittest.TestCase):
