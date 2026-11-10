@@ -27,8 +27,10 @@ torchrun --nproc_per_node=2 \
 Several files can go into one feature directory. Each is tokenized on its own:
 --data-path files are supervised on every assistant turn (on the last one only
 with --train-only-last-turn), --last-turn-data-path files on the last assistant
-turn only. The samples are then interleaved with --shuffle-seed (or kept in
-command-line order with --no-shuffle), and ${output_path}/dataset_manifest.json
+turn only. --preformat-data-path and --preformat-last-turn-data-path apply
+the same supervision choices to JSONL files containing rendered text. The
+samples are then interleaved with --shuffle-seed (or kept in source group
+order with --no-shuffle), and ${output_path}/dataset_manifest.json
 records the mix so a resumed run cannot silently reuse features of another one:
 torchrun --nproc_per_node=8 \
     scripts/prepare_hidden_states.py \
@@ -193,9 +195,26 @@ def parse_args():
         ),
     )
     data_group.add_argument(
+        "--preformat-data-path",
+        "--preformat-datapath",
+        nargs="+",
+        default=[],
+        metavar="FILE",
+        help="JSONL file(s) with rendered text. Supervise every assistant turn "
+        "(only the last with --train-only-last-turn).",
+    )
+    data_group.add_argument(
+        "--preformat-last-turn-data-path",
+        "--preformat-lastturndatapath",
+        nargs="+",
+        default=[],
+        metavar="FILE",
+        help="JSONL file(s) with rendered text. Supervise only the last assistant turn.",
+    )
+    data_group.add_argument(
         "--train-only-last-turn",
         action="store_true",
-        help="Supervise only the last assistant turn of the --data-path files too.",
+        help="Supervise only the last assistant turn of --data-path and --preformat-data-path too.",
     )
     data_group.add_argument(
         "--shuffle-seed",
@@ -226,7 +245,7 @@ def parse_args():
     data_group.add_argument(
         "--is-preformatted",
         action="store_true",
-        help="Whether the input data is preformatted text with the chat template already applied to the conversation messages.",
+        help="Read --data-path and --last-turn-data-path as already rendered text.",
     )
     data_group.add_argument("--num-samples", type=int, default=None)
     data_group.add_argument(
@@ -431,11 +450,13 @@ def parse_args():
         ),
     )
     args = parser.parse_args()
-    if not args.data_path and not args.last_turn_data_path:
-        parser.error("pass at least one of --data-path and --last-turn-data-path")
-    resolved = [
-        os.path.abspath(path) for path in args.data_path + args.last_turn_data_path
-    ]
+    sources = resolve_data_sources(args)
+    if not sources:
+        parser.error(
+            "pass at least one data source (--data-path, --last-turn-data-path, "
+            "--preformat-data-path or --preformat-last-turn-data-path)"
+        )
+    resolved = [os.path.abspath(source.path) for source in sources]
     if len(set(resolved)) != len(resolved):
         parser.error("each data file may be passed only once")
     if args.reserved_index_ranges is not None:
@@ -475,6 +496,7 @@ class DataSource:
 
     path: str
     train_only_last_turn: bool
+    is_preformatted: bool = False
 
 
 # Parser behaviour the CLI cannot express. Bump a template's entry whenever its
@@ -488,11 +510,17 @@ LOSS_OPEN, LOSS_CLOSE = "<<LOSS>>", "<</LOSS>>"
 
 
 def resolve_data_sources(args: argparse.Namespace) -> List[DataSource]:
-    sources = [
-        DataSource(path, bool(args.train_only_last_turn)) for path in args.data_path
+    groups = (
+        (args.data_path, args.train_only_last_turn, args.is_preformatted),
+        (args.last_turn_data_path, True, args.is_preformatted),
+        (args.preformat_data_path, args.train_only_last_turn, True),
+        (args.preformat_last_turn_data_path, True, True),
+    )
+    return [
+        DataSource(path, last_turn, preformatted)
+        for paths, last_turn, preformatted in groups
+        for path in paths
     ]
-    sources += [DataSource(path, True) for path in args.last_turn_data_path]
-    return sources
 
 
 def _source_cache_key(args: argparse.Namespace, source: DataSource) -> str:
@@ -509,14 +537,15 @@ def _source_cache_key(args: argparse.Namespace, source: DataSource) -> str:
         "chat_template": args.chat_template,
         "renderer": _RENDERER_VERSIONS.get(args.chat_template),
         "target_model_path": args.target_model_path,
-        "is_preformatted": args.is_preformatted,
+        "is_preformatted": source.is_preformatted,
         "filter_candidate_samples": args.filter_candidate_samples,
         "shuffle_seed": args.shuffle_seed,
     }
     return hashlib.md5(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
-def load_source_dataset(args: argparse.Namespace, path: str) -> Dataset:
+def load_source_dataset(args: argparse.Namespace, source: DataSource) -> Dataset:
+    path = source.path
     stat = os.stat(path)
     return Dataset.from_generator(
         generator=safe_conversations_generator,
@@ -525,7 +554,7 @@ def load_source_dataset(args: argparse.Namespace, path: str) -> Dataset:
         gen_kwargs={
             "file_path": path,
             "file_identity": f"{stat.st_size}-{stat.st_mtime_ns}",
-            "is_preformatted": bool(args.is_preformatted),
+            "is_preformatted": source.is_preformatted,
         },
         cache_dir=os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -558,7 +587,7 @@ def build_processed_dataset(
             shuffle_seed=args.shuffle_seed,
             cache_dir=os.path.join(args.cache_dir, "processed_dataset"),
             cache_key=_source_cache_key(args, source),
-            is_preformatted=args.is_preformatted,
+            is_preformatted=source.is_preformatted,
             train_only_last_turn=source.train_only_last_turn,
             num_proc=args.build_dataset_num_proc,
             minimum_valid_tokens=args.minimum_valid_tokens,
@@ -596,6 +625,7 @@ def summarize_source(source: DataSource, *, rows: int, dataset) -> Dict[str, obj
     return {
         "path": os.path.abspath(source.path),
         "train_only_last_turn": source.train_only_last_turn,
+        "is_preformatted": source.is_preformatted,
         "rows": rows,
         "samples": len(dataset),
         "tokens": tokens,
@@ -611,13 +641,21 @@ def build_dataset_manifest(
 ) -> Dict[str, object]:
     """Describe everything that decides which sample lands at which index."""
 
+    formats = {stats["is_preformatted"] for stats in source_stats}
+    common_format = next(iter(formats)) if len(formats) == 1 else None
+    if common_format is not None:
+        # Keep the exact v1 identity for existing captures, including reserved-index resumes.
+        source_stats = [
+            {key: value for key, value in stats.items() if key != "is_preformatted"}
+            for stats in source_stats
+        ]
     return {
         "version": 1,
         "target_model_path": args.target_model_path,
         "chat_template": args.chat_template,
         "renderer": _RENDERER_VERSIONS.get(args.chat_template),
         "max_length": args.max_length,
-        "is_preformatted": args.is_preformatted,
+        "is_preformatted": common_format,
         "minimum_valid_tokens": args.minimum_valid_tokens,
         "filter_candidate_samples": args.filter_candidate_samples,
         "num_samples": args.num_samples,
@@ -1672,7 +1710,7 @@ def main():
     for source in sources:
         with rank_0_priority():
             print_with_rank(f"Loading/building dataset cache for {source.path}...")
-            raw_dataset = load_source_dataset(args, source.path)
+            raw_dataset = load_source_dataset(args, source)
         processed = build_processed_dataset(
             args,
             raw_dataset,

@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import torch
@@ -17,6 +18,7 @@ from scripts.prepare_hidden_states import (
     build_dataset_manifest,
     build_processed_dataset,
     format_processed_sample,
+    load_source_dataset,
     mix_source_datasets,
     parse_args,
     resolve_data_sources,
@@ -76,6 +78,27 @@ class DataSourceCliTest(unittest.TestCase):
 
         self.assertEqual([DataSource("cot.jsonl", True)], resolve_data_sources(args))
 
+    def test_preformatted_paths_match_legacy_flags(self):
+        for explicit, old in [
+            ("--preformat-datapath", "--data-path"),
+            ("--preformat-lastturndatapath", "--last-turn-data-path"),
+        ]:
+            for extra in [(), ("--train-only-last-turn",)]:
+                new_args = _args(explicit, "text.jsonl", *extra)
+                old_args = _args(old, "text.jsonl", "--is-preformatted", *extra)
+                (new_source,) = resolve_data_sources(new_args)
+                (old_source,) = resolve_data_sources(old_args)
+                self.assertTrue(new_source.is_preformatted)
+                self.assertEqual(old_source, new_source)
+                self.assertEqual(
+                    _source_cache_key(old_args, old_source),
+                    _source_cache_key(new_args, new_source),
+                )
+
+    def test_reject_duplicate_across_formats(self):
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            _args("--data-path", "a.jsonl", "--preformat-lastturndatapath", "./a.jsonl")
+
     def test_at_least_one_source_is_required(self):
         with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
             _args()
@@ -111,6 +134,73 @@ class SourceBuildTest(unittest.TestCase):
         self.assertTrue(last_turn.kwargs["train_only_last_turn"])
         self.assertNotEqual(every_turn.kwargs["cache_key"], last_turn.kwargs["cache_key"])
         self.assertEqual(42, every_turn.kwargs["shuffle_seed"])
+
+    def test_mixed_sources_load_and_supervise_the_expected_text(self):
+        from tests.test_data.test_qwen38_template_serving import byte_tokenizer
+
+        tokenizer = byte_tokenizer()
+        messages = [
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "first"},
+            {"role": "user", "content": "followup"},
+            {"role": "assistant", "content": "final"},
+        ]
+        rendered = tokenizer.apply_chat_template(messages, tokenize=False)
+        with tempfile.TemporaryDirectory() as directory:
+            args_list = []
+            for index, flag in enumerate(
+                (
+                    "--data-path",
+                    "--last-turn-data-path",
+                    "--preformat-data-path",
+                    "--preformat-last-turn-data-path",
+                )
+            ):
+                path = Path(directory) / f"{index}.jsonl"
+                record = {"text": rendered} if index >= 2 else {"messages": messages}
+                path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+                args_list.extend([flag, str(path)])
+            args = _args(
+                *args_list,
+                "--cache-dir",
+                directory,
+                "--chat-template",
+                "qwen3.8",
+                "--build-dataset-num-proc",
+                "1",
+            )
+            sources = resolve_data_sources(args)
+            datasets = []
+            with mock.patch(
+                "scripts.prepare_hidden_states.rank_0_priority", contextlib.nullcontext
+            ):
+                for source in sources:
+                    raw = load_source_dataset(args, source)
+                    datasets.append(
+                        build_processed_dataset(args, raw, tokenizer, source=source)
+                    )
+            mixed = mix_source_datasets(datasets, shuffle=False, seed=42)
+            self.assertEqual(4, len(mixed))
+            for idx, row in enumerate(mixed):
+                ids = row["input_ids"].flatten()
+                mask = row["loss_mask"].flatten().bool()
+                self.assertEqual(rendered, tokenizer.decode(ids))
+                all_turns = "\n</think>\n\nfirst<|im_end|>\n"
+                final = "\n</think>\n\nfinal<|im_end|>\n"
+                self.assertEqual(
+                    (all_turns if idx % 2 == 0 else "") + final,
+                    tokenizer.decode(ids[mask]),
+                )
+            stats = [
+                summarize_source(src, rows=1, dataset=data)
+                for src, data in zip(sources, datasets)
+            ]
+            manifest = build_dataset_manifest(args, stats, total_samples=4)
+            self.assertEqual(
+                [False, False, True, True],
+                [s["is_preformatted"] for s in manifest["sources"]],
+            )
+            self.assertIsNone(manifest["is_preformatted"])
 
     def test_cache_key_follows_file_edits_and_the_template(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -181,6 +271,13 @@ class DatasetManifestTest(unittest.TestCase):
             for index, source in enumerate(resolve_data_sources(args))
         ]
         return build_dataset_manifest(args, stats, total_samples=4)
+
+    def test_uniform_formats_keep_the_legacy_manifest_shape(self):
+        for preformatted in (False, True):
+            manifest = self._manifest(is_preformatted=preformatted)
+            self.assertIs(manifest["is_preformatted"], preformatted)
+            for source in manifest["sources"]:
+                self.assertNotIn("is_preformatted", source)
 
     def test_writes_once_then_accepts_the_same_dataset(self):
         manifest = self._manifest()

@@ -125,11 +125,13 @@ torchrun --standalone --nproc_per_node=8 \
 | --- | --- |
 | `--data-path` | 一个或多个 JSONL。**每一轮** assistant 都监督。 |
 | `--last-turn-data-path` | 一个或多个 JSONL。**只监督最后一轮** assistant。典型场景：agent 轨迹，前面几轮是别的模型写的。 |
-| `--train-only-last-turn` | 让 `--data-path` 的文件也按"只监督最后一轮"处理。 |
+| `--preformat-data-path` / `--preformat-datapath` | 一个或多个已渲染的 `text` JSONL。监督每轮 assistant。 |
+| `--preformat-last-turn-data-path` / `--preformat-lastturndatapath` | 一个或多个已渲染的 `text` JSONL。只监督最后一轮 assistant。 |
+| `--train-only-last-turn` | 让 `--data-path` 和 `--preformat-data-path` 也只监督最后一轮。 |
 | `--shuffle-seed` / `--no-shuffle` | 多个文件默认按 seed 交错混合；`--no-shuffle` 改成按命令行顺序拼接（每个文件自己还是会 shuffle）。 |
 | `--chat-template` | **必须和训练 recipe 里的 `data.chat_template` 一模一样**，否则训出来的和serving时解出来的不是一套 token 流。 |
 | `--max-length` | 截断长度。同样要和训练的 `data.max_length` 对齐。 |
-| `--is-preformatted` | 数据已经套好模板、只有 `text` 字段时加。 |
+| `--is-preformatted` | 把 `--data-path` 和 `--last-turn-data-path` 全部按 `text` 读取。混用对话与预渲染文件时省略此开关。 |
 | `--minimum-valid-tokens` | 截断后 loss mask 里可训练 token 少于这个数的样本直接丢。DSpark 建议 `10`——它需要相邻两个被监督的 token 才能落一个锚点。 |
 | `--num-samples` | 取多少条。 |
 | `--filter-candidate-samples` | 冒烟用：只 tokenize 这么多候选再过滤取 `--num-samples`。全量跑时别加。 |
