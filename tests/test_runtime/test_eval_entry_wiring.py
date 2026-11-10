@@ -27,6 +27,7 @@ class TestEvalAssembly(unittest.TestCase):
                 "data": {
                     "train_data_path": "/train.jsonl",
                     "cache_key": "train-cache",
+                    "preserve_thinking": False,
                 },
                 "training": {"max_steps": 1},
                 "deployment": {
@@ -61,6 +62,7 @@ class TestEvalAssembly(unittest.TestCase):
         self.assertEqual(result, [{"task_id": "eval"}])
         self.assertEqual(prepare.call_args.args[:2], ("/eval.jsonl", tokenizer))
         self.assertEqual(prepare.call_args.kwargs["cache_key"], "eval-cache")
+        self.assertFalse(prepare.call_args.kwargs["preserve_thinking"])
 
     def test_offline_config_wires_eval_into_the_unified_runtime(self):
         cfg = Config.model_validate(

@@ -243,6 +243,17 @@ def parse_args():
     data_group.add_argument("--max-length", type=int, default=2048)
     data_group.add_argument("--chat-template", type=str, default="llama3")
     data_group.add_argument(
+        "--preserve-thinking",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Override the chat template's history reasoning policy. For Qwen3.8, "
+            "--no-preserve-thinking removes reasoning before the latest real user "
+            "query, retaining the current query's tool-chain reasoning. "
+            "Omit to keep the tokenizer default."
+        ),
+    )
+    data_group.add_argument(
         "--is-preformatted",
         action="store_true",
         help="Read --data-path and --last-turn-data-path as already rendered text.",
@@ -544,6 +555,8 @@ def _source_cache_key(args: argparse.Namespace, source: DataSource) -> str:
         "filter_candidate_samples": args.filter_candidate_samples,
         "shuffle_seed": args.shuffle_seed,
     }
+    if args.preserve_thinking is not None:
+        identity["preserve_thinking"] = args.preserve_thinking
     return hashlib.md5(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
@@ -592,6 +605,7 @@ def build_processed_dataset(
             cache_key=_source_cache_key(args, source),
             is_preformatted=source.is_preformatted,
             train_only_last_turn=source.train_only_last_turn,
+            preserve_thinking=args.preserve_thinking,
             num_proc=args.build_dataset_num_proc,
             minimum_valid_tokens=args.minimum_valid_tokens,
             loss_mask_filter=loss_mask_filter,
@@ -652,7 +666,7 @@ def build_dataset_manifest(
             {key: value for key, value in stats.items() if key != "is_preformatted"}
             for stats in source_stats
         ]
-    return {
+    manifest = {
         "version": 1,
         "target_model_path": args.target_model_path,
         "chat_template": args.chat_template,
@@ -667,6 +681,9 @@ def build_dataset_manifest(
         "sources": source_stats,
         "total_samples": total_samples,
     }
+    if args.preserve_thinking is not None:
+        manifest["preserve_thinking"] = args.preserve_thinking
+    return manifest
 
 
 def print_dataset_mix(manifest: Mapping[str, object]) -> None:

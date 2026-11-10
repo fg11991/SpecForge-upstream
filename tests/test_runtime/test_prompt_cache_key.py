@@ -17,6 +17,7 @@ def _cache_config(path: str):
             chat_template="llama3",
             is_preformatted=False,
             train_only_last_turn=False,
+            preserve_thinking=None,
             max_prompts=None,
         ),
         model=SimpleNamespace(
@@ -32,6 +33,14 @@ def _cache_config(path: str):
 
 
 class TestPromptCacheKey(unittest.TestCase):
+    def test_tracks_preserve_thinking_override(self):
+        config = _cache_config("/missing.jsonl")
+        keys = set()
+        for policy in (None, True, False):
+            config.data.preserve_thinking = policy
+            keys.add(_prompt_cache_key(config))
+        self.assertEqual(len(keys), 3)
+
     def test_tracks_source_content(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "prompts.jsonl")

@@ -432,6 +432,8 @@ class DataConfig(StrictConfigModel):
     chat_template: str = "llama3"
     is_preformatted: bool = False
     train_only_last_turn: bool = False
+    #: None keeps the tokenizer default. False drops reasoning before the latest user query.
+    preserve_thinking: Optional[bool] = None
     build_dataset_num_proc: int = Field(default=8, gt=0)
     #: Ordered background feature-loader workers. ``None`` preserves the
     #: former strategy defaults (EAGLE/P-EAGLE=4, DFlash-family=8).

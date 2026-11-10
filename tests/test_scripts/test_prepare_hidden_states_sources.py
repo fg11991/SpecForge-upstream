@@ -109,6 +109,105 @@ class DataSourceCliTest(unittest.TestCase):
 
 
 class SourceBuildTest(unittest.TestCase):
+    def test_capture_pipeline_applies_policy_to_raw_and_preformatted_sources(self):
+        from tests.test_data.test_qwen38_template_serving import (
+            MULTI_TURN,
+            byte_tokenizer,
+            render,
+        )
+
+        tokenizer = byte_tokenizer()
+        original = render(MULTI_TURN, enable_thinking=True)
+        with tempfile.TemporaryDirectory() as directory:
+            for preformatted in (False, True):
+                path = Path(directory) / f"source_{preformatted}.jsonl"
+                record = (
+                    {"text": original}
+                    if preformatted
+                    else {"conversations": MULTI_TURN}
+                )
+                path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+                for flag, policy in (
+                    ("--preserve-thinking", True),
+                    ("--no-preserve-thinking", False),
+                ):
+                    args = _args(
+                        "--preformat-data-path" if preformatted else "--data-path",
+                        str(path),
+                        flag,
+                        "--chat-template",
+                        "qwen3.8",
+                        "--cache-dir",
+                        directory,
+                        "--build-dataset-num-proc",
+                        "1",
+                        "--max-length",
+                        "32000",
+                    )
+                    (source,) = resolve_data_sources(args)
+                    with mock.patch(
+                        "scripts.prepare_hidden_states.rank_0_priority",
+                        contextlib.nullcontext,
+                    ):
+                        dataset = build_processed_dataset(
+                            args,
+                            load_source_dataset(args, source),
+                            tokenizer,
+                            source=source,
+                        )
+                    self.assertEqual(len(dataset), 1)
+                    self.assertEqual(
+                        tokenizer.decode(dataset[0]["input_ids"].flatten()),
+                        render(
+                            MULTI_TURN,
+                            enable_thinking=True,
+                            preserve_thinking=policy,
+                        ),
+                    )
+
+    def test_preserve_thinking_cli_forwarding_cache_and_manifest(self):
+        source = DataSource("data.jsonl", False)
+        keys = set()
+        for flag, policy in (
+            ([], None),
+            (["--preserve-thinking"], True),
+            (["--no-preserve-thinking"], False),
+        ):
+            args = _args("--data-path", source.path, *flag)
+            self.assertIs(args.preserve_thinking, policy)
+            keys.add(_source_cache_key(args, source))
+            with (
+                mock.patch(
+                    "scripts.prepare_hidden_states.rank_0_priority",
+                    contextlib.nullcontext,
+                ),
+                mock.patch(
+                    "scripts.prepare_hidden_states.build_eagle3_dataset"
+                ) as build_dataset,
+            ):
+                build_processed_dataset(
+                    args,
+                    mock.sentinel.dataset,
+                    mock.sentinel.tokenizer,
+                    source=source,
+                )
+            self.assertIs(build_dataset.call_args.kwargs["preserve_thinking"], policy)
+            manifest = build_dataset_manifest(args, [], total_samples=0)
+            if policy is None:
+                self.assertNotIn("preserve_thinking", manifest)
+            else:
+                self.assertIs(manifest["preserve_thinking"], policy)
+        self.assertEqual(len(keys), 3)
+
+        default_args = _args("--data-path", source.path)
+        manifest = build_dataset_manifest(default_args, [], total_samples=0)
+        with tempfile.TemporaryDirectory() as directory:
+            write_dataset_manifest(directory, manifest)
+            default_args.preserve_thinking = False
+            changed = build_dataset_manifest(default_args, [], total_samples=0)
+            with self.assertRaisesRegex(ValueError, "preserve_thinking"):
+                write_dataset_manifest(directory, changed)
+
     def test_build_forwards_the_mode_and_keys_the_cache_on_it(self):
         args = _args("--data-path", "data.jsonl")
 

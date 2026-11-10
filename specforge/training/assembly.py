@@ -412,6 +412,8 @@ def _prompt_cache_key(
         "strategy": cfg.training.strategy,
         "input_modality": cfg.model.input_modality,
     }
+    if cfg.data.preserve_thinking is not None:
+        identity["preserve_thinking"] = cfg.data.preserve_thinking
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
@@ -455,6 +457,7 @@ def _prepare_prompts(
         max_length=cfg.data.max_length,
         is_preformatted=cfg.data.is_preformatted,
         train_only_last_turn=cfg.data.train_only_last_turn,
+        preserve_thinking=cfg.data.preserve_thinking,
         cache_dir=cfg.data.cache_dir,
         cache_key=cache_key,
         num_proc=cfg.data.build_dataset_num_proc,

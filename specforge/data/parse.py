@@ -159,7 +159,9 @@ class GeneralParser(Parser):
     def _prepare_system_message(message: dict) -> dict:
         return {"role": "system", "content": message["content"]}
 
-    def set_assistant_pattern(self, chat_template: ChatTemplate):
+    def set_assistant_pattern(
+        self, chat_template: ChatTemplate, preserve_thinking: bool | None = None
+    ):
         if chat_template.assistant_pattern_type == "longcat":
             self.assistant_pattern = (
                 re.escape(self.assistant_message_separator)
@@ -204,8 +206,18 @@ class GeneralParser(Parser):
                 + r"|<\|(?:assistant|system|observation)\|>|$)"
             )
         else:
+            assistant_header = re.escape(self.assistant_message_separator)
+            if (
+                preserve_thinking is not None
+                and self.assistant_message_separator.endswith("<think>\n")
+            ):
+                # History rendered with preserve_thinking=False has no thinking opener.
+                assistant_header = (
+                    re.escape(self.assistant_message_separator[: -len("<think>\n")])
+                    + r"(?:<think>\n)?"
+                )
             self.assistant_pattern = (
-                re.escape(self.assistant_message_separator)
+                assistant_header
                 + r"([\s\S]*?(?:"
                 + re.escape(self._end_of_turn_token())
                 + "|$))"
@@ -231,6 +243,11 @@ class GeneralParser(Parser):
         tool: List[Dict] = [],
         **kwargs,
     ) -> Dict[str, List[torch.Tensor]]:
+        self.set_assistant_pattern(
+            self.chat_template, preserve_thinking=kwargs.get("preserve_thinking")
+        )
+        if preformatted and kwargs.get("preserve_thinking") is False:
+            conversation = self._drop_previous_chatml_thinking(conversation)
         if not preformatted:
             conversation = [
                 self._normalize_message(message) for message in conversation
@@ -319,6 +336,38 @@ class GeneralParser(Parser):
         return self._encode_with_loss_mask(
             conversation, max_length, train_only_last_turn
         )
+
+    @staticmethod
+    def _drop_previous_chatml_thinking(conversation: str) -> str:
+        """Apply Qwen's preserve_thinking=False rule to already rendered ChatML."""
+        turn_pattern = re.compile(
+            r"<\|im_start\|>(user|assistant|system|tool)\n([\s\S]*?)<\|im_end\|>"
+        )
+        turns = list(turn_pattern.finditer(conversation))
+        if not turns:
+            raise ValueError(
+                "preserve_thinking=False on preformatted input requires ChatML turns"
+            )
+        last_query = -1
+        for turn in reversed(turns):
+            content = turn[2].strip()
+            if turn[1] == "user" and not (
+                content.startswith("<tool_response>")
+                and content.endswith("</tool_response>")
+            ):
+                last_query = turn.start()
+                break
+        parts = []
+        cursor = 0
+        for turn in turns:
+            if turn[1] == "assistant" and turn.start() < last_query:
+                content = re.sub(
+                    r"\A<think>\n[\s\S]*?\n</think>\n\n", "", turn[2], count=1
+                )
+                parts.extend((conversation[cursor : turn.start(2)], content))
+                cursor = turn.end(2)
+        parts.append(conversation[cursor:])
+        return "".join(parts)
 
     def _encode_with_loss_mask(
         self,

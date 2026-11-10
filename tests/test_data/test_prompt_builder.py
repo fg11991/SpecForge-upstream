@@ -168,6 +168,7 @@ class TestPreparePromptTasks(unittest.TestCase):
                     max_length=128,
                     is_preformatted=False,
                     train_only_last_turn=True,
+                    preserve_thinking=False,
                     cache_dir=tmp_dir,
                     cache_key="cache-key",
                     num_proc=3,
@@ -199,6 +200,7 @@ class TestPreparePromptTasks(unittest.TestCase):
         self.assertEqual(build_calls[0]["chat_template"], "text-template")
         self.assertEqual(build_calls[0]["minimum_valid_tokens"], 2)
         self.assertTrue(build_calls[0]["train_only_last_turn"])
+        self.assertFalse(build_calls[0]["preserve_thinking"])
 
     def test_raw_conversations_forward_loss_mask_filter(self):
         raw_rows = [

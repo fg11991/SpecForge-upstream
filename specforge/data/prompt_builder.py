@@ -32,6 +32,7 @@ def prepare_prompt_tasks(
     min_loss_tokens: int = 1,
     max_prompts: int | None = None,
     loss_mask_filter: Callable[[Sequence[int]], bool] | None = None,
+    preserve_thinking: bool | None = None,
 ) -> Sequence[PromptTaskDict]:
     """Prepare runtime prompt dictionaries from a JSONL file.
 
@@ -73,6 +74,11 @@ def prepare_prompt_tasks(
 
     limit = None if max_prompts in (None, 0) else max_prompts
     if has_input_ids:
+        if preserve_thinking is not None:
+            raise ValueError(
+                "preserve_thinking requires conversation or preformatted text input; "
+                "pre-tokenized prompts must be regenerated with the desired setting"
+            )
         rows = (
             (record, f"{path_string}:{line_number}")
             for line_number, record in _iter_records(path_string)
@@ -93,6 +99,7 @@ def prepare_prompt_tasks(
         max_length=max_length,
         is_preformatted=is_preformatted,
         train_only_last_turn=train_only_last_turn,
+        preserve_thinking=preserve_thinking,
         cache_dir=cache_dir,
         cache_key=cache_key,
         num_proc=num_proc,
@@ -110,6 +117,7 @@ def _prepare_raw_prompts(
     max_length: int,
     is_preformatted: bool,
     train_only_last_turn: bool,
+    preserve_thinking: bool | None,
     cache_dir: str | None,
     cache_key: str | None,
     num_proc: int | None,
@@ -140,6 +148,7 @@ def _prepare_raw_prompts(
         cache_key=cache_key,
         is_preformatted=is_preformatted,
         train_only_last_turn=train_only_last_turn,
+        preserve_thinking=preserve_thinking,
         minimum_valid_tokens=min_loss_tokens,
         loss_mask_filter=loss_mask_filter,
     )

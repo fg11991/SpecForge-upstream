@@ -122,6 +122,7 @@ def preprocess_conversations(
     is_preformatted: bool = False,
     train_only_last_turn: bool = False,
     tools: Optional[List[List[Dict]]] = [[]],
+    preserve_thinking: Optional[bool] = None,
     **kwargs,
 ) -> Dict[str, List[torch.Tensor]]:
     """
@@ -136,6 +137,7 @@ def preprocess_conversations(
         is_preformatted: Whether the input is already formatted text strings.
         train_only_last_turn: If True, only the last assistant turn contributes to the loss.
         tools: Optional list of tools information corresponding to each conversation, used for tool-use conversations.
+        preserve_thinking: Optional template override for historical reasoning.
 
     Returns:
         A dictionary containing:
@@ -169,6 +171,8 @@ def preprocess_conversations(
         if not source:
             # if the source is None, skip it
             continue
+        if preserve_thinking is not None:
+            kwargs_item["preserve_thinking"] = preserve_thinking
         parsed = parser.parse(
             source,
             max_length,
@@ -201,6 +205,7 @@ def build_eagle3_dataset(
     minimum_valid_tokens: Optional[int] = None,
     loss_mask_filter: Optional[Callable[[object], bool]] = None,
     candidate_samples: Optional[int] = None,
+    preserve_thinking: Optional[bool] = None,
 ) -> HFDataset:
     """
     build eagle3 dataset
@@ -226,6 +231,7 @@ def build_eagle3_dataset(
                         If False, expects "conversations" column with ShareGPT format.
         train_only_last_turn: If True, only the last assistant turn contributes to the loss.
                              Useful for thinking models where history may not contain thoughts.
+        preserve_thinking: Optional template override for historical reasoning.
         minimum_valid_tokens: If set, drops samples with fewer trainable tokens.
         loss_mask_filter: Optional algorithm-owned predicate applied after
                           tokenization and truncation.
@@ -239,6 +245,8 @@ def build_eagle3_dataset(
     """
     if minimum_valid_tokens is not None and minimum_valid_tokens < 0:
         raise ValueError("minimum_valid_tokens must be >= 0")
+    if preserve_thinking is not None and cache_key is not None:
+        cache_key = f"{cache_key}_preserve_thinking_{preserve_thinking}"
     if loss_mask_filter is not None and not callable(loss_mask_filter):
         raise TypeError("loss_mask_filter must be callable or None")
     if candidate_samples is not None:
@@ -277,6 +285,7 @@ def build_eagle3_dataset(
                 max_length,
                 is_preformatted=True,
                 train_only_last_turn=train_only_last_turn,
+                preserve_thinking=preserve_thinking,
                 tools=[[] for _ in range(len(examples["text"]))],
             )
         else:
@@ -319,6 +328,7 @@ def build_eagle3_dataset(
                 max_length,
                 is_preformatted=False,
                 train_only_last_turn=train_only_last_turn,
+                preserve_thinking=preserve_thinking,
                 tools=tools,
                 **examples,
             )

@@ -29,6 +29,7 @@ import unittest
 import warnings
 
 from specforge.data.parse import Qwen38TraceParser, ThinkingParser
+from specforge.data.preprocessing import preprocess_conversations
 from specforge.data.template import TEMPLATE_REGISTRY
 
 TEMPLATE_PATH = os.path.join(
@@ -457,6 +458,85 @@ class Qwen38ParsedLossMaskTest(ParsedLossMaskMixin, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tokenizer = byte_tokenizer()
+
+
+class PreserveThinkingPolicyTest(unittest.TestCase):
+    def test_history_policy_matches_the_template_in_text_ids_and_masks(self):
+        tokenizer = byte_tokenizer()
+        messages = [
+            *TOOL_TURNS,
+            {"role": "user", "content": "And tomorrow?"},
+            {
+                "role": "assistant",
+                "reasoning_content": "CURRENT_REASONING_C",
+                "content": "",
+                "tool_calls": TOOL_TURNS[2]["tool_calls"],
+            },
+            {"role": "user", "content": "<tool_response>Rain tomorrow</tool_response>"},
+            {
+                "role": "assistant",
+                "reasoning_content": "CURRENT_REASONING_D",
+                "content": "Rain tomorrow.",
+            },
+        ]
+        original = render(messages, tools=TOOLS, enable_thinking=True)
+        for policy in (None, True, False):
+            kwargs = {} if policy is None else {"preserve_thinking": policy}
+            expected = render(messages, tools=TOOLS, enable_thinking=True, **kwargs)
+            for preformatted in (False, True):
+                for last_only in (False, True):
+                    with self.subTest(
+                        policy=policy, preformatted=preformatted, last_only=last_only
+                    ):
+                        result = preprocess_conversations(
+                            tokenizer,
+                            [original if preformatted else messages],
+                            TEMPLATE_REGISTRY.get("qwen3.8-trace"),
+                            max_length=32000,
+                            is_preformatted=preformatted,
+                            train_only_last_turn=last_only,
+                            tools=[TOOLS],
+                            preserve_thinking=policy,
+                        )
+                        ids = result["input_ids"][0].flatten()
+                        mask = result["loss_mask"][0].flatten().bool()
+                        self.assertEqual(tokenizer.decode(ids), expected)
+                        self.assertTrue(result["attention_mask"][0].all())
+                        for message in (messages[2], messages[4]):
+                            self.assertEqual(
+                                message["reasoning_content"] in expected,
+                                policy is not False,
+                            )
+                        for message in (messages[6], messages[8]):
+                            self.assertIn(message["reasoning_content"], expected)
+                        supervised = []
+                        for index, message in enumerate(messages):
+                            if message["role"] != "assistant":
+                                continue
+                            if last_only and index != len(messages) - 1:
+                                continue
+                            text = generation(message) + "\n"
+                            if policy is False and index < 5:
+                                text = text.split("</think>\n\n", 1)[1]
+                            supervised.append(text)
+                        self.assertEqual(
+                            tokenizer.decode(ids[mask]), "".join(supervised)
+                        )
+        self.assertIn("I should call the tool.", original)
+
+    def test_current_tool_chain_keeps_all_reasoning_when_history_is_disabled(self):
+        tokenizer = byte_tokenizer()
+        parser = ThinkingParser(tokenizer, TEMPLATE_REGISTRY.get("qwen3.8"))
+        expected = render(TOOL_TURNS, tools=TOOLS, enable_thinking=True)
+        for preformatted in (False, True):
+            ids, _ = parser.parse(
+                expected if preformatted else TOOL_TURNS,
+                max_length=32000,
+                preformatted=preformatted,
+                tool=TOOLS,
+                preserve_thinking=False,
+            )
+            self.assertEqual(tokenizer.decode(ids), expected)
 
 
 @unittest.skipUnless(
